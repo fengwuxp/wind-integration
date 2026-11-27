@@ -1,0 +1,126 @@
+# 数据隔离接入验证与排障
+
+完成[数据隔离装配](../guides/data-isolation.md)后，在实际 Mapper、SqlSessionFactory 和业务入口验证以下行为。
+
+<a id="verification"></a>
+## 接入验证与排障
+
+### 接入时验证什么
+
+每种受控资源上线前，核对它的实体、所属 SqlSessionFactory 和业务查询入口，在该工厂确认插件和规则已生效。用两个租户、两个工作空间的数据验证可见结果，并按[读写配合、缓存与性能](../guides/data-isolation.md#读写配合缓存与性能)核验实际工厂的缓存配置和授权变更后的读取结果。完整迁移租户隔离到 Wind 时确认原生 TenantFactory 未启用；保留 Flex 租户时，Wind 显式配置其他维度，并分别验证手写 SQL 和写入边界。生成 SQL 与 XML/注解 SQL 都应覆盖，不能只检查 Bean 或正常列表。
+
+| 验证场景 | 预期结果 |
+| --- | --- |
+| 同一范围查询列表、详情、计数、聚合、分页、导出 | 返回记录、总数与统计使用相同边界；越界 ID 不可见 |
+| 普通实体仅有 tenantId 字段或 Flex 租户注解 | 补显式 Wind 规则后，生成与手写 SQL 均隔离 |
+| 无 DATA、有效空范围、缺失或非法权限范围 | 按宿主权限合同裁决无 DATA 的行为；分组已准备且为空时无记录，未准备或非法范围须拒绝查询 |
+| 多个合法完整分支 | 保留分支内部的字段/关系配对和 AND，分支间按已裁决语义组合；基础边界与原业务条件继续 AND |
+| 单个/多个目标租户、嵌套上下文、异常退出、线程复用 | 只返回获准范围，退出后恢复，不残留前次身份 |
+| 忽略一个或多个内置维度 | 只移除对应字段条件，普通字段和权限策略仍生效；退出后恢复 |
+| 根记录合法、关系记录跨租户或团队 | 不能通过越界关系分支获得访问 |
+| 工单转派、部门移动、新增下级或任职到期 | 在约定的范围重算与缓存策略下反映变化，提交人含义保持不变 |
+| 不支持的 SQL、范围供应失败或解析失败 | 查询失败，不回退为无隔离 SQL |
+| 租户字段填充及 UPDATE/DELETE | 原生租户能力退役后，独立写入机制仍限制合法目标 |
+
+目标数据库上的插件组合、类型处理器、关系时效和查询计划由消费应用验证。字段范围能正确转换成 SQL，不代表主体资格、引用有效性或写操作已经通过授权。
+
+### 诊断日志
+
+排查隔离是否生效、查询为什么被拒绝时，可为下面两个类临时开启 DEBUG：
+
+```yaml
+logging:
+  level:
+    com.wind.mybatis.plugin.DataIsolationQueryInterceptor: DEBUG
+    com.wind.mybatis.plugin.SelectIsolationRewriter: DEBUG
+```
+
+同一次查询用 `statement`（Mapper 语句 ID）定位；并发请求的关联沿用应用已有的 traceId 日志配置。
+
+| 日志 | 用途 |
+| --- | --- |
+| `metadata ready` | 确认 Mapper、表、受保护实体数量及是否开启严格模式；元数据建立或刷新时记录 |
+| `skipped` / `unchanged` | 区分缓存命中的非隔离查询、没有匹配策略、策略未追加条件 |
+| `prepared` | 确认 SQL 文本是否改变（`sqlChanged`）、绑定参数总数及准备耗时；不把参数适配导致的 BoundSql 对象变化算作 SQL 改写 |
+| `rejected` | WARN 记录拒绝查询的阶段、异常类型和抛出位置；原异常继续向调用方抛出 |
+
+失败阶段由拦截器内部的 `PreparationStage` 枚举定义：结果映射检查（`RESULT_MAPPING`）、取得 SQL（`BOUND_SQL`）、元数据建立（`METADATA`）、SQL 改写（`REWRITE`）、语句复制（`STATEMENT_COPY`）和缓存键重建（`CACHE_KEY`）。数据库执行异常由原调用链处理，这两类日志不重复记录。
+
+需要比较改写前后 SQL 时，将拦截器临时调整为 TRACE：
+
+```yaml
+logging:
+  level:
+    com.wind.mybatis.plugin.DataIsolationQueryInterceptor: TRACE
+```
+
+`Read isolation SQL` 在同一个日志事件中提供 `statement`、`sqlChanged`、`before` 和 `after`。前后内容来自本次查询已经生成的 BoundSql，不会为了记录日志再次求值动态 SQL、范围供应者或策略。SQL 未改变时复用同一份展示文本。需要逐策略和逐叶的内部诊断时，再将 SelectIsolationRewriter 调整为 TRACE，查看 `Resolving read isolation` 和 `rewritten`。
+
+SQL 展示文本保留查询结构与绑定占位符，隐藏字面量及注释，保留简单反引号表名与列名，其他复杂引号标识符隐藏；含反斜杠转义或无法确定边界的输入保守省略。它用于结构对照，不是可复制执行的原始 SQL。每段输入最多 16,384 个字符，超出后直接省略正文，只报告长度及省略原因；展示输出也受长度限制。无法可靠处理的词法形式会省略正文，不回退输出原文。
+
+INFO 不记录逐次查询；DEBUG 和 WARN 不输出 SQL、参数值、授权集合或异常消息/堆栈。TRACE 同样不展开参数值。调用方仍会收到查询原始异常，应用统一异常日志也须遵循脱敏要求。新增对照诊断发生运行时异常时舍弃诊断，不改变查询结果，也不覆盖原查询异常。
+
+准备耗时不含数据库执行和 SQL 展示处理；关闭 DEBUG 时不采集该耗时。关闭 TRACE 时不进行诊断词法扫描或展示字符串构建；仅开启 DEBUG 时会比较 SQL 文本以确定 sqlChanged。TRACE 开启后，短 SQL 的展示处理采用现有 JSQLParser 词法能力，不构建完整语法树，也不增加解析执行器或 SQL 日志缓存。
+
+生产排查应限定实例和开启时段，完成后恢复原日志级别。日志文件的异步写入、滚动与保留期限沿应用已有日志配置；异步输出仍有队列、分配和磁盘成本。本组件不新增观测 SPI、采样器或语句白名单，SQL 诊断也不承担权限审计。
+
+### 常见问题
+
+| 现象或诊断 | 优先检查 |
+| --- | --- |
+| 查询没有隔离 | 插件是否在实际工厂；表是否有 BaseMapper；实体是否匹配接口或显式规则 |
+| `Entity has no isolation strategy or public declaration` | 为实体补隔离策略；确实无需隔离时才声明为公共实体 |
+| `Query table has no isolation mapping` | 实际 SQL 是否涉及未登记表或严格模式不支持的 schema 限定名 |
+| `Required entity has no protected mapper` | 当前工厂是否登记了该实体的 BaseMapper，是否有适用策略 |
+| 缺少上下文时返回空结果 | 默认规则把 null 转为空范围；入口是否绑定需要的维度 |
+| `Missing isolation scope` | 自定义字段 Supplier 是否返回 null |
+| `Missing or unsupported isolation column mapping` | 配置的是 Java 属性还是物理列；属性是否真实持久化 |
+| `Ambiguous isolation rules` | 是否有互不包含的接口规则同时匹配同一维度 |
+| `Conflicting isolation mappings for table` | 同工厂同名表的实体与规则是否一致 |
+| `Isolation strategy does not support relation queries` | 内表适用策略是否明确实现 resolveRelation |
+| `Unsupported isolation relation predicate` | 正向 EXISTS、别名、列映射、AND 关联键和子查询形态 |
+| `Read isolation supports single-table SELECT only` | 原查询是否有不受支持的 JOIN、子查询或分页结构 |
+| `Cannot parse query` / `Unsupported parameter placement` | 脱敏 SQL、参数映射及实际插件顺序 |
+| `Unsupported SQL comment syntax` | 是否包含可执行、嵌套或歧义注释，以及未引用的 `#`；改用受支持的注释形式 |
+| `Unsupported SQL statement tail` | 结尾分号之后是否还有另一条 SQL；每次只执行一条受支持查询 |
+| `Unsupported SQL quoted literal` | 固定 SQL 文本是否用反斜杠转义引号；改用参数绑定或标准双写引号 |
+| 忽略后仍有过滤 | 原 WHERE、普通字段及其他策略；迁移是否残留 Flex 原生租户过滤 |
+| 生成查询与手写 SQL 结果不同 | 原生 TenantFactory 是否已停用，两类查询是否使用同一工厂、上下文和 Wind 规则 |
+| 新增关系或任职到期后结果未变 | 一级/二级缓存、业务缓存及范围快照是否更新 |
+| 环境字段插入失败 | ServiceInfoUtils 是否能读到非空白的应用 profile |
+| 分页、树或加密字段异常 | counter/converter、children/parent_id 映射、TextEncryptor 初始化与密钥 |
+
+诊断保留 statement ID、异常类型和必要的上下文标识，不输出完整授权集合或敏感明文。发现跨归属结果时先停止受影响入口，核对实际执行 SQL 与上下文；回退使用验证过的应用、依赖和配置组合，不以关闭隔离恢复查询。
+
+### 构建与测试
+
+在仓库根目录先用 `mvn -version` 核对实际使用 JDK 25。当前 4.1 分支的查询忽略组件依赖正式版 ScopedValue，无须启用预览功能。JDK 21 应使用对应的兼容分支，不能仅修改 revision 将当前源码降到 4.0 构建。
+
+```bash
+WIND_MYBATIS_TESTS='MybatisQueryMethodHelperTests,MybatisTreeObjectHelperTests,TenantContextHolderTests,DataIsolationContextHolderTests,DataIsolationQueryIgnoreHolderTests,IsolationSqlDiagnosticsTests,SelectIsolationRewriterTests,SelectIsolationRelationTests,SelectIsolationExecutionTests,DataIsolationQueryInterceptorIntegrationTests,DataIsolationDefaultsIntegrationTests,DataIsolationMetadataIntegrationTests,WorkspaceIsolationIntegrationTests,DataIsolationReadWriteIntegrationTests,DynamicSqlIsolationIntegrationTests,RelationshipPermissionIntegrationTests,DataIsolationRelationIntegrationTests,FieldDataIsolationStrategyIntegrationTests,FieldDataIsolationStrategyConfigurationTests,FieldDataIsolationStrategyGroupedIntegrationTests,DataIsolationSpringIntegrationTests,DataIsolationCoverageIntegrationTests,CompositeSelectIsolationIntegrationTests,SqlCommentIsolationIntegrationTests'
+
+mvn -o -pl tests -am clean verify \
+  -Dmaven.test.skip=false -DskipTests=false -Dtest.ignore.failure=false \
+  "-Dtest=$WIND_MYBATIS_TESTS" "-Dit.test=$WIND_MYBATIS_TESTS" \
+  -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false
+```
+
+`-o` 适用于依赖已缓存的环境；首次构建先通过项目配置的 Maven 仓库解析依赖。父 POM 在 Surefire 和 Failsafe 阶段均有测试执行，分别用 test 和 it.test 限定范围，并从两类报告核对实际数量、失败和跳过项。`verify` 生成制品，不发布。
+
+| 测试入口 | 核对内容 |
+| --- | --- |
+| [上下文](../../core/src/test/java/com/wind/integration/core/context/DataIsolationContextHolderTests.java)、[查询忽略](../../core/src/test/java/com/wind/integration/core/context/DataIsolationQueryIgnoreHolderTests.java) | 嵌套、异常恢复、线程复用、传播边界及租户 Long 兼容 |
+| [查询隔离](../../tests/src/test/java/com/wind/mybatis/isolation/DataIsolationQueryInterceptorIntegrationTests.java) | 查询形态、参数、插件链、缓存、分页与游标 |
+| [字段策略](../../tests/src/test/java/com/wind/mybatis/plugin/FieldDataIsolationStrategyIntegrationTests.java)、[字段配置](../../tests/src/test/java/com/wind/mybatis/plugin/FieldDataIsolationStrategyConfigurationTests.java) | 显式规则、覆盖选择、实体属性、并集及忽略边界 |
+| [覆盖校验](../../tests/src/test/java/com/wind/mybatis/plugin/DataIsolationCoverageIntegrationTests.java) | 严格模式、公共声明、未知表、启动校验及旧构造兼容 |
+| [注释边界](../../tests/src/test/java/com/wind/mybatis/plugin/SqlCommentIsolationIntegrationTests.java) | 原 SQL/策略条件、完整尾注释、JDBC 前拒绝及字面量兼容 |
+| [复合查询](../../tests/src/test/java/com/wind/mybatis/plugin/CompositeSelectIsolationIntegrationTests.java) | 派生计数、UNION、参数顺序、不同分支的范围和拒绝形态 |
+| [关系结构](../../extends/mybatis-flex-extends/src/test/java/com/wind/mybatis/plugin/SelectIsolationRelationTests.java)、[关系执行](../../tests/src/test/java/com/wind/mybatis/isolation/DataIsolationRelationIntegrationTests.java) | 受控 EXISTS、内表策略、拒绝路径及实际 JDBC 参数顺序 |
+| [解析执行器](../../extends/mybatis-flex-extends/src/test/java/com/wind/mybatis/plugin/SelectIsolationExecutionTests.java) | 执行器复用、饱和拒绝、排队超时、中断恢复及并发范围隔离 |
+| [读写配合](../../tests/src/test/java/com/wind/mybatis/plugin/DataIsolationReadWriteIntegrationTests.java) | 租户、工作空间和测试数据的读取与赋值接口区分、插入与读取的归属来源、忽略不改变填充 |
+| [Spring 装配](../../tests/src/test/java/com/wind/mybatis/spring/DataIsolationSpringIntegrationTests.java) | Starter 安装、策略集合、Mapper 扫描及并发读取 |
+| [查询与树工具](../../extends/mybatis-flex-extends/src/test/java/com/wind/mybatis/flex) | MySQL 条件参数化、树拉平顺序和副本独立性 |
+
+仓内数据库测试使用 H2。生产数据库方言、完整权限流程、真实范围供应、业务入口覆盖和容量需要在消费应用验收，不能从组件测试通过推导为全局生产准入。
+
+<a id="source"></a>

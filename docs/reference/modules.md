@@ -2,21 +2,32 @@
 
 下表列出当前 Maven reactor 中供应用使用的 JAR。它们的 `groupId` 均为 `com.wind.integration`。在应用的 `dependencyManagement` 中导入 `wind-integration-dependencies` BOM 后，可以按表中实际的 `artifactId` 声明依赖并省略版本。本仓库当前开发版本为 `4.1.0-SNAPSHOT`。[版本清单](../../dependencies/pom.xml) · [根 POM](../../pom.xml)
 
-## 存储、密钥和消息
+<a id="存储密钥和消息"></a>
 
-业务模块可只声明公共接口。负责启动的模块再选择服务实现、身份和连接配置。例如，使用阿里云 OSS 的服务，业务层依赖 `wind-oss-api`，启动模块添加 `wind-oss-alibabacloud`。采用 Spring Boot 属性装配时，再添加阿里云 Starter。[公共接口](../../abstractions/README.md) · [云产品接入](../../wind-alibabacloud/README.md)
+## 公共接口
 
-| artifactId | 在什么情况下使用 |
+在业务模块声明需要的 API，再由应用传入或装配实现。API 约定调用形态，外部服务的身份和连接要求由实现确定。[接口与装配关系](../guides/common-apis.md)
+
+| artifactId | 使用条件 |
 | --- | --- |
-| [wind-oss-api](../../abstractions/oss/pom.xml) | 通过对象存储接口上传、读取和管理文件。调用时提供所选实现的客户端。 |
-| [wind-kms-api](../../abstractions/kms/pom.xml) | 按密钥标识加解密，或按名称、版本读取托管凭据。应用可直接提供客户端，也可通过 SPI 发现提供者。 |
-| [wind-message-api](../../abstractions/message/pom.xml) | 定义邮件等消息、模板和发送器。在业务层定义通知模型时可单独引入。 |
-| [wind-alibabacloud-credentials](../../wind-alibabacloud/credentials/README.md) | 用已有身份配置创建阿里云凭据客户端，供一个或多个产品 SDK 使用。 |
-| [wind-oss-alibabacloud](../../wind-alibabacloud/oss/pom.xml) | 使用阿里云 OSS 实现对象存储 API，应用指定访问身份和服务端点。 |
-| [wind-kms-alibabacloud](../../wind-alibabacloud/kms/pom.xml) | 使用阿里云 KMS 进行加解密和凭据读取，同时提供默认实现的 SPI 登记。 |
-| [wind-message-emial-albabacloud](../../wind-alibabacloud/email/pom.xml) | 通过阿里云 DirectMail 发送邮件。坐标保留现有拼写，需提供访问身份和发信账号。 |
-| [wind-message-dingtalk](../../wind-alibabacloud/dingtalk/pom.xml) | 向指定钉钉群的机器人发送消息，使用该机器人的 Webhook 和加签配置。 |
-| [wind-alibabacloud-spring-boot-starter](../../wind-alibabacloud/spring-boot-starter/pom.xml) | 用 Spring 装配阿里云凭据。OSS 和邮件实现是可选依赖，由应用按产品添加。KMS 的默认客户端有独立的取凭据流程。 |
+| [wind-oss-api](../../abstractions/oss/pom.xml) | 通过统一接口上传、读取和管理对象。应用提供所选实现的客户端 |
+| [wind-kms-api](../../abstractions/kms/pom.xml) | 按密钥标识加解密，或按名称、版本读取托管凭据。应用直接提供客户端，或按需要登记 SPI |
+| [wind-message-api](../../abstractions/message/pom.xml) | 使用邮件等消息模型、模板和发送契约。发送器由应用选择 |
+
+## 供应商实现与 Spring 装配
+
+以下构件只在应用选择对应服务时引入。普通 Java 显式创建客户端；Spring 装配依赖各产品提供的条件，添加一个公共 API 不会自动加载所有实现。当前没有 MinIO、Amazon S3 或通用 SMTP 适配器，应用可使用自己的 SDK 或实现公共契约。
+
+| artifactId | 使用条件与装配方式 |
+| --- | --- |
+| [wind-alibabacloud-credentials](../guides/alibabacloud/index.md) | 已选择阿里云身份来源时创建凭据客户端，供一个或多个产品 SDK 使用 |
+| [wind-oss-alibabacloud](../../wind-alibabacloud/oss/pom.xml) | 使用阿里云 OSS；配置其身份、endpoint 和目标 Bucket |
+| [wind-kms-alibabacloud](../../wind-alibabacloud/kms/pom.xml) | 使用阿里云 KMS 加解密或读取凭据，包含默认 KMS Provider 的 SPI 登记 |
+| [wind-message-emial-albabacloud](../../wind-alibabacloud/email/pom.xml) | 通过 DirectMail 发送邮件，需配置阿里云身份、邮件 endpoint 和发件账号。坐标保留现有拼写 |
+| [wind-message-dingtalk](../../wind-alibabacloud/dingtalk/pom.xml) | 向钉钉群发送机器人消息，使用目标群的 token 与加签密钥 |
+| [wind-alibabacloud-spring-boot-starter](../../wind-alibabacloud/spring-boot-starter/pom.xml) | 在 Spring 中绑定阿里云身份并装配 OSS、邮件；产品实现是可选依赖，由应用分别添加。KMS 默认 SPI 与钉钉有各自的装配入口 |
+
+选择阿里云后，从[产品总览](../guides/alibabacloud/index.md)确定具体接入步骤。使用其他服务时，按[接入已有 SDK](../guides/common-apis.md#选择供应商或接入已有-sdk)处理。
 
 ## 应用基础设施
 
@@ -25,20 +36,24 @@
 | [wind-integration-core](../../core/pom.xml) | 服务之间共享租户、工作空间隔离模型与上下文，或使用任务、工作流参与者等公共契约。该构件传递引入 `wind-message-api`。 |
 | [wind-operator](../../wind-operator/pom.xml) | 构造操作者身份和操作主体类型，匹配当前应用。 |
 | [wind-infra-commons](../guides/infrastructure.md) | 按业务键加锁、为回调划定事务、组装模板消息、读取 KMS 凭据，或用 Redis 为多个实例共享分时段序号。 |
-| [mybatis-flex-extends](../../extends/mybatis-flex-extends/README.md) | 在 MyBatis-Flex 读写中应用数据隔离、字段填充等规则，按需注册拦截器和监听器。 |
+| [mybatis-flex-extends](../guides/mybatis-flex.md) | 在 MyBatis-Flex 读写中应用数据隔离、字段填充等规则，按需注册拦截器和监听器。 |
 
 `wind-infra-commons` 使用 Wind Middleware 的 `WindLock`、`TemporalSequenceFactory` 等类型。应用接入 Integration 的 Redisson 适配即可复用这些契约。Spring Boot 服务骨架、请求追踪、配置中心等基础能力由 Middleware 提供。[基础设施模块依赖](../../extends/infra-commons/pom.xml)
 
-## 文档、指标与业务模型
+<a id="文档指标与业务模型"></a>
+
+## 共享业务模型与计算
+
+金额、流程路径和指标的模型及计算组件可在普通 Java 代码中调用。指标取数、流程实例保存以及 IM 运行仍需要各自的应用资源，具体条件如下。
 
 | artifactId | 在什么情况下使用 |
 | --- | --- |
 | [wind-office-core](../../office/core/pom.xml) | 定义文档导入导出任务、转换行数据，或使用 CSV 读写器。 |
 | [wind-office-excel](../../office/excel/pom.xml) | 使用基于 EasyExcel 的 Excel 读写、导入任务和模板渲染。 |
-| [wind-metrics](../metrics/README.md) | 定义指标、生成统计 SQL、计算结果。宿主应用提供事实表映射、查询执行与快照存储。 |
-| [wind-money](../../wind-money/pom.xml) | 用整数金额和币种表达值，进行同币种运算及精度转换。应用定义输入校验、舍入及交易规则。 |
+| [wind-metrics](../guides/metrics.md) | 定义指标、生成统计 SQL、计算结果。宿主应用提供事实表映射、查询执行与快照存储。 |
+| [wind-money](../../wind-money/pom.xml) | 在内存中表示金额与币种，进行同币种运算和精度转换。应用定义输入校验、舍入及交易规则。 |
 | [wind-im](../../wind-im/pom.xml) | 建立 Socket.IO 会话、发送和路由即时消息。业务应用接入聊天会话、消息存储等 SPI。 |
-| [wind-workflow](../guides/workflow.md) | 根据工作流或审批定义解析执行路径。应用负责驱动和保存流程实例。 |
+| [wind-workflow](../guides/workflow.md) | 根据定义和业务变量解析路径，无需云客户端。应用负责候选人解析、任务推进和实例保存。 |
 
 ## 构建与旧工程迁移
 

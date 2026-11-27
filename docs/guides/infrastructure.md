@@ -85,7 +85,7 @@ TemplateMessageSender.send(notice, "A123", Map.of("recipient", "buyer@example.co
 
 ## 按名称读取 KMS 托管凭据
 
-`wind-infra-commons` 通过 Java SPI 登记了 `WindCredentialsProvider` 的默认实现，首次读取时取得 `WindKmsClientProvider` 提供的凭据客户端。应用需在运行时引入一个可用的 KMS 实现。例如，添加 `com.wind.integration:wind-kms-alibabacloud` 并配置有权读取目标凭据的身份和 KMS 端点。阿里云默认 KMS 客户端的身份选择和端点解析见[阿里云 KMS 接入](../../wind-alibabacloud/README.md#kms)。
+`wind-infra-commons` 通过 Java SPI 登记了 `WindCredentialsProvider` 的默认实现，首次读取时取得 `WindKmsClientProvider` 提供的凭据客户端。应用需在运行时引入一个可用的 KMS 实现。例如，添加 `com.wind.integration:wind-kms-alibabacloud` 并配置有权读取目标凭据的身份和 KMS 端点。阿里云默认 KMS 客户端的身份选择和端点解析见[阿里云 KMS 接入](alibabacloud/kms.md#使用-kms-加解密和读取托管凭据)。
 
 ```java
 import com.wind.core.WindCredentialsProvider;
@@ -98,7 +98,9 @@ String secretText = credentials.getCredentials("orders-db");
 
 `orders-db` 是示例托管凭据名。默认提供者复用客户端，每次调用按名称读取文本内容。需要指定版本或取得凭据详情时，使用 `WindCredentialsClient.getCredentials(name, version)`。运行时找不到 `WindKmsClientProvider` 会在首次取客户端时抛出 `IllegalStateException`。[凭据提供者](../../extends/infra-commons/src/main/java/com/wind/integration/infrastructure/kms/DefaultKmsCredentialsProvider.java) · [版本读取接口](../../abstractions/kms/src/main/java/com/wind/integration/kms/WindCredentialsClient.java)
 
-加解密文本使用 `KmsTextEncryptor.defaults()`。应用也可把已有的 `WindCryptoClient` 传入构造器。请在加载 `KmsTextEncryptor` 前通过 JVM 属性 `-Dwind.kms.db.encrypt.id=<key-id>` 指定加密密钥标识。加解密使用这一标识，按名称读取托管凭据走独立的客户端方法。[KMS 文本加密器](../../extends/infra-commons/src/main/java/com/wind/integration/infrastructure/kms/KmsTextEncryptor.java)
+`KmsTextEncryptor.defaults()` 取得默认 SPI 的加解密客户端，构造器也接受已有的 `WindCryptoClient`。在加载这个类之前，通过 JVM 属性 `-Dwind.kms.db.encrypt.id=<key-id>` 指定加密密钥标识。它将输入字符串直接交给客户端，并直接返回解密结果。
+
+使用当前阿里云实现时，加密前要把 UTF-8 明文编码成 Base64，解密后再解码为原文。`KmsTextEncryptor` 本身没有补上这两步，普通中文、日期文本和数据库字段需要由应用在调用边界完成转换。需要一个接受和返回普通文本的 `TextEncryptor` 时，应在应用提供的实现中封装该转换，再接到字段处理器。现有数据应沿原调用约定验证往返和历史密文读取。[完整文本往返示例](alibabacloud/kms.md#使用-kms-加解密和读取托管凭据) · [文本包装实现](../../extends/infra-commons/src/main/java/com/wind/integration/infrastructure/kms/KmsTextEncryptor.java)
 
 ## 多个实例共享分时段序号
 

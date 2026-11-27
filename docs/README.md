@@ -1,38 +1,33 @@
 # Wind Integration 开发者 Wiki
 
-Wind Integration 面向需要复用业务基础能力的后端应用。它既提供外部系统的访问接口与适配，也提供应用间共享的业务模型、计算规则和执行组件。应用把这些组件接入自己的业务入口、数据源与运行环境。当前文档对应本仓库 4.1 分支，使用 JDK 25。[项目首页](../README.md) · [模块参考](reference/modules.md)
+Wind Integration 为后端应用提供共享业务模型、计算组件，以及存储、密钥和消息等外部系统的接口与适配器。接入条件取决于选用的能力：金额运算和流程路径计算可以在普通 Java 代码中完成；指标查询需要业务数据源；访问云服务还需要所选供应商的客户端、身份和资源。当前文档对应 4.1 分支，使用 JDK 25。[项目首页](../README.md) · [开始选模块](getting-started/existing-project.md)
 
-## 能力如何进入应用
+<a id="能力如何进入应用"></a>
 
-同一业务可以组合多个模块。例如一次申请审批先按业务事实计算参与路径，由应用保存实例与任务；数据库查询按可信主体限制可见范围；审批完成后调用渠道发送通知；报表再按定义好的口径统计业务结果。各模块分别维护自己的计算或调用契约，应用负责让整个流程按业务状态推进。
+## 先确定需要哪一类能力
 
-| 能力 | 模块负责的结果 | 应用提供的内容 |
+| 需要完成的工作 | 接入条件 | 从哪里开始 |
 | --- | --- | --- |
-| 外部系统接入 | 存储、密钥、托管凭据及通知请求的转换与调用 | 云身份、资源权限、端点、消息内容和重试安排 |
-| 基础设施执行 | 按键互斥、事务回调、模板通知、共享分时段计数 | 锁名、租期、数据源事务、时区及业务失败处理 |
-| 数据隔离 | 作用域内的隔离维度、查询约束和插入归属 | 可信主体与范围、实体映射、实际业务查询入口 |
-| 指标 | 版本化统计口径、SQL 生成、原始量合并及结果计算 | 事实映射、权限、生效修订、查询路线、快照和调度 |
-| 流程与审批 | 按条件边计算审批和抄送节点顺序，提供参与者策略声明 | 候选人解析、流程实例、任务分派、动作执行、超时处理和保存 |
-| 金额 | 带币种的金额表示、同币种运算及精度转换 | 金额输入校验、舍入、交易和账务规则 |
-| 文档处理 | CSV/Excel 读写、行转换和导入导出任务模型 | 数据来源、业务校验、任务执行和结果保存 |
-| 即时通信 | 连接与会话组件、节点间消息路由及广播 | 认证、会话业务、消息仓储、撤回规则和部署环境 |
+| 表达金额、计算流程路径、定义或求值指标 | 引入所需 Java 模块。金额运算和路径计算不需要云账号；执行指标查询时由应用提供事实映射和数据源，保存流程与快照时还需应用的存储及事务 | [共享能力接入](getting-started/existing-project.md#直接使用共享能力) |
+| 让业务通过统一接口读写对象、使用密钥或发送消息 | 引入公共 API，并由应用传入具体实现。已有供应商 SDK 可以继续直接使用；需要统一调用契约时再适配 | [公共接口与实现装配](guides/common-apis.md) |
+| 使用本仓库已有的供应商适配 | 先确认实际服务与支持范围，再提供其身份、端点及资源。普通 Java 显式创建客户端，Spring 应用可使用该供应商的装配方式 | [当前供应商与构件](reference/modules.md#供应商实现与-spring-装配) |
 
-接入时先确定应用需要的结果及责任，再选模块并装配运行依赖。例如指标模块的核心模型可以用于管理和校验统计口径，执行真实查询还要接入宿主数据源；流程模块可以直接计算路径，持久化审批过程需要应用自己的状态和事务。运行行为及失败边界在各任务指南中说明。
+公共 API 定义业务能调用的操作，供应商模块将调用转换为具体服务请求，Starter 再把配置和客户端接入 Spring 容器。选用金额或流程模块不会要求应用引入阿里云依赖；只有已经选择阿里云产品的应用，才进入其认证及产品指南。
 
 ## 按任务阅读
 
-| 要完成的任务 | 使用文档 |
+| 要完成的任务 | 文档 |
 | --- | --- |
-| 在已有服务中选模块、管理版本并验证接入 | [应用接入](getting-started/existing-project.md) |
-| 在业务层定义存储、加解密和通知调用 | [公共接口](../abstractions/README.md) |
-| 配置共享身份，接入 OSS、KMS、DirectMail 和钉钉 | [阿里云接入](guides/alibabacloud.md) |
-| 从 AK/SK 迁移到 ACK OIDC，或单独配置产品身份 | [凭据工厂](../wind-alibabacloud/credentials/README.md) · [Starter 迁移](../wind-alibabacloud/spring-boot-starter/MIGRATION.md) |
-| 用回调加锁、执行事务、发模板消息或取序号 | [基础设施组件](guides/infrastructure.md) |
-| 在数据库查询中应用可信访问范围 | [MyBatis-Flex 扩展](../extends/mybatis-flex-extends/README.md) |
-| 定义指标、编译查询、解释和计算结果 | [指标指南](metrics/README.md) |
-| 设计条件分支并计算审批参与路径 | [流程设计与接入](guides/workflow.md) |
-| 选 Maven 坐标、查聚合模块与迁移关系 | [模块参考](reference/modules.md) |
-| 从源码构建并确认测试实际执行 | [开发与验证](contributing.md) |
+| 管理依赖，确定直接使用组件还是装配外部客户端 | [接入已有应用](getting-started/existing-project.md) |
+| 用金额及币种表示值，查各共享模块的运行条件 | [共享业务模型与计算](reference/modules.md#共享业务模型与计算) |
+| 定义指标、映射业务字段、查询并计算结果 | [指标指南](guides/metrics.md) |
+| 按业务条件计算审批参与路径 | [流程设计与接入](guides/workflow.md) |
+| 统一存储、密钥或消息调用，接入已有 SDK | [公共接口](guides/common-apis.md) |
+| 已选择阿里云 OSS、KMS 或 DirectMail | [统一认证与产品选择](guides/alibabacloud/index.md) |
+| 向钉钉群发送机器人通知 | [钉钉群机器人](guides/alibabacloud/dingtalk.md) |
+| 使用业务锁、事务回调、模板消息或共享序号 | [基础设施组件](guides/infrastructure.md) |
+| 在数据库查询中应用可信访问范围 | [MyBatis-Flex 扩展](guides/mybatis-flex.md) · [数据隔离](guides/data-isolation.md) |
+| 查 Maven 坐标或从源码构建验证 | [模块参考](reference/modules.md) · [开发与验证](contributing.md) |
 
 ## 三个项目如何组合
 
@@ -48,15 +43,15 @@ Integration 根 POM 继承 Middleware 的构建与依赖约定，并导入 Secur
 
 ### 配置中心和托管凭据
 
-Middleware 负责读取配置及执行 `@{CRE('orders-db', 'password')}` 表达式，`WindCredentialsProvider` 接口也归 Middleware。Integration 的 `DefaultKmsCredentialsProvider` 通过 KMS 实现读取托管凭据。配置中心的 Group、Data ID 和共享规则查 Middleware 的 `docs/guides/nacos-config.md`，KMS 的访问身份、默认 SPI 和端点查本项目指南。用于获取 KMS 凭据的初始身份应由运行环境独立提供，避免用尚未取得的凭据初始化同一个 KMS 客户端。[KMS 接入](guides/alibabacloud.md#使用-kms-加解密和读取托管凭据)
+Middleware 负责读取配置及执行 `@{CRE('orders-db', 'password')}` 表达式，`WindCredentialsProvider` 接口也归 Middleware。Integration 的 `DefaultKmsCredentialsProvider` 通过 KMS 实现读取托管凭据。配置中心的 Group、Data ID 和共享规则查 Middleware 的 `docs/guides/nacos-config.md`，KMS 的访问身份、默认 SPI 和端点查本项目指南。用于获取 KMS 凭据的初始身份应由运行环境独立提供，避免用尚未取得的凭据初始化同一个 KMS 客户端。[KMS 接入](guides/alibabacloud/kms.md#使用-kms-加解密和读取托管凭据)
 
 ### 验证码和消息投递
 
-Security 决定验证码的生成、存储、有效期、验证次数和校验结果。应用把需要投递的内容交给 Integration 的消息发送器，并选择渠道、收件人和发送身份。渠道接受请求和用户收到通知是不同阶段，应用按所需送达保证保存发送记录和处理结果。[消息接口](../abstractions/README.md) · [渠道调用](guides/alibabacloud.md#发送邮件与钉钉群通知)
+Security 决定验证码的生成、存储、有效期、验证次数和校验结果。应用把需要投递的内容交给 Integration 的消息发送器，并选择渠道、收件人和发送身份。渠道接受请求和用户收到通知是不同阶段，应用按所需送达保证保存发送记录和处理结果。[消息接口](guides/common-apis.md#调用与实现装配) · [已有渠道实现](reference/modules.md#供应商实现与-spring-装配)
 
 ### 权限判断和 SQL 隔离
 
-Security 和业务域确定可信主体及其允许访问的资源范围。Integration 的上下文和 MyBatis 扩展把这个范围应用到查询条件与字段填充。应用需在请求或任务入口建立范围，在退出时恢复上下文，并验证其 SQL、Mapper 和缓存路径都进入预期约束。[数据隔离接入](../extends/mybatis-flex-extends/README.md#71-最小接入)
+Security 和业务域确定可信主体及其允许访问的资源范围。Integration 的上下文和 MyBatis 扩展把这个范围应用到查询条件与字段填充。应用需在请求或任务入口建立范围，在退出时恢复上下文，并验证其 SQL、Mapper 和缓存路径都进入预期约束。[数据隔离接入](guides/data-isolation.md#最小接入)
 
 ## 语雀主题与当前文档
 

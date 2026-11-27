@@ -6,14 +6,14 @@ Wind Integration 是面向业务应用的共享能力与外部系统接入组件
 
 | 用途 | 文档 |
 | --- | --- |
-| 选择 OSS、KMS 或消息 API | [公共能力接口](abstractions/README.md) |
-| 接入阿里云 OSS、KMS 或邮件推送 | [身份、装配与调用流程](docs/guides/alibabacloud.md) |
-| 将存量应用从 AK/SK 迁到 ACK OIDC | [4.1.0 迁移步骤](wind-alibabacloud/spring-boot-starter/MIGRATION.md) |
-| 向钉钉群发送机器人消息 | [钉钉群机器人](wind-alibabacloud/README.md#钉钉群机器人) |
+| 选择 OSS、KMS 或消息 API | [公共能力接口](docs/guides/common-apis.md) |
+| 接入阿里云 OSS、KMS 或邮件推送 | [身份、装配与调用流程](docs/guides/alibabacloud/index.md) |
+| 将存量应用从 AK/SK 迁到 ACK OIDC | [4.1.0 迁移步骤](docs/guides/alibabacloud/index.md#认证配置迁移) |
+| 向钉钉群发送机器人消息 | [钉钉群机器人](docs/guides/alibabacloud/dingtalk.md) |
 | 在已有应用中引入 BOM、装配组件并验证第一次调用 | [应用接入](docs/getting-started/existing-project.md) |
 | 使用业务锁、事务、模板通知和 Redis 序号 | [基础设施指南](docs/guides/infrastructure.md) |
-| 接入 MyBatis-Flex 查询、字段填充和数据隔离 | [持久层扩展](extends/mybatis-flex-extends/README.md) |
-| 构建指标查询与结果计算 | [指标指南](docs/metrics/README.md) |
+| 接入 MyBatis-Flex 查询、字段填充和数据隔离 | [持久层扩展](docs/guides/mybatis-flex.md) |
+| 构建指标查询与结果计算 | [指标指南](docs/guides/metrics.md) |
 | 根据条件确定审批参与路径 | [流程设计与接入](docs/guides/workflow.md) |
 | 选用金额、Office 或 IM 等共享能力 | [模块能力与应用责任](docs/README.md#能力如何进入应用) |
 | 查询模块坐标、运行测试和定位失败 | [模块参考](docs/reference/modules.md) · [开发与验证](docs/contributing.md) |

@@ -7,6 +7,7 @@ import com.aliyun.credentials.utils.AuthConstant;
 import com.wind.common.exception.AssertUtils;
 import com.wind.common.exception.BaseException;
 import com.wind.common.exception.DefaultExceptionCode;
+import com.wind.common.util.ServiceInfoUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -202,9 +203,12 @@ public final class AlibabaCloudCredentialsFactory {
                 }
             }
             case AuthConstant.OIDC_ROLE_ARN, AuthConstant.ECS_RAM_ROLE, AuthConstant.CREDENTIALS_URI -> {
-                AssertUtils.isNull(config.getAccessKeyId(), "当前凭据类型不允许配置 accessKeyId");
-                AssertUtils.isNull(config.getAccessKeySecret(), "当前凭据类型不允许配置 accessKeySecret");
-                AssertUtils.isNull(config.getSecurityToken(), "当前凭据类型不允许配置 securityToken");
+                if (ServiceInfoUtils.isOnline()) {
+                    // 线下环境为了兼容本地启动，配置启动参数覆盖，这个断言仅线上做
+                    AssertUtils.isNull(config.getAccessKeyId(), "当前凭据类型不允许配置 accessKeyId");
+                    AssertUtils.isNull(config.getAccessKeySecret(), "当前凭据类型不允许配置 accessKeySecret");
+                    AssertUtils.isNull(config.getSecurityToken(), "当前凭据类型不允许配置 securityToken");
+                }
             }
             default -> throw BaseException.common("不支持该凭据类型，请显式选择 access_key、sts、ram_role_arn、ecs_ram_role、oidc_role_arn 或 credentials_uri");
         }

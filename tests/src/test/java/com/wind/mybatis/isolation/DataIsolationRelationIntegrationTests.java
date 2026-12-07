@@ -8,6 +8,8 @@ import com.mybatisflex.core.mybatis.FlexConfiguration;
 import com.mybatisflex.core.mybatis.FlexSqlSessionFactoryBuilder;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.wind.mybatis.plugin.DataIsolationQueryInterceptor;
+import com.wind.mybatis.isolation.DataIsolationStrategy.Condition;
+import com.wind.mybatis.isolation.DataIsolationStrategy.QueryContext;
 import lombok.Getter;
 import lombok.Setter;
 import org.apache.ibatis.annotations.Param;
@@ -23,8 +25,10 @@ import org.junit.jupiter.api.Test;
 
 import javax.sql.DataSource;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -46,6 +50,8 @@ class DataIsolationRelationIntegrationTests {
     private long selectedId = 1L;
 
     private long departmentId = 100L;
+
+    private List<Long> relationTenants = List.of(10L);
 
     @BeforeEach
     void setUp() throws Exception {
@@ -143,6 +149,106 @@ class DataIsolationRelationIntegrationTests {
         }
     }
 
+    @Test
+    void testTrustedNegativeRelationKeepsInnerHardBoundaries() {
+        try (SqlSession session = factoryWithCondition(context -> Condition.of(
+                "NOT EXISTS (SELECT 1 FROM strategy_link l WHERE l.root_id = "
+                        + context.column("id") + " AND l.department_id = ?)", 100L)).openSession()) {
+            RootMapper mapper = session.getMapper(RootMapper.class);
+            assertEquals(List.of(1L, 3L, 5L, 6L), mapper.ids(0L, 10));
+            assertEquals(4L, mapper.countRows());
+        }
+    }
+
+    @Test
+    void testOriginalNegativeRelationIsStillRejected() {
+        try (SqlSession session = factory().openSession()) {
+            assertRejected(() -> session.getMapper(RootMapper.class).originalNotExists(), "single-table SELECT only");
+        }
+    }
+
+    @Test
+    void testTwoValuedNegativeRelationKeepsInnerHardBoundaries() {
+        try (SqlSession session = factoryWithCondition(context -> Condition.of(
+                "EXISTS (SELECT 1 FROM strategy_link l WHERE l.root_id = "
+                        + context.column("id") + " AND l.department_id = ?)", 100L).not()).openSession()) {
+            assertEquals(List.of(1L, 3L, 5L, 6L), session.getMapper(RootMapper.class).ids(0L, 10));
+        }
+    }
+
+    /**
+     * 用关系除法表达每个已命中租户都存在同对象、同租户的团队依据；拆合条件不能改变结果。
+     */
+    @Test
+    void testEveryMatchedTenantRequiresItsOwnCorrelatedWitness() throws Exception {
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("INSERT INTO strategy_link VALUES (101,1,100,10,1000),(102,1,200,20,1000)");
+        }
+        relationTenants = List.of(10L, 20L);
+        for (boolean splitReadonly : List.of(false, true)) {
+            for (boolean splitWritable : List.of(false, true)) {
+                try (SqlSession session = factoryWithCondition(context -> writeCondition(context,
+                        splitReadonly, splitWritable, List.of(100L, 200L))).openSession()) {
+                    assertEquals(List.of(1L), session.getMapper(RootMapper.class).ids(0L, 10));
+                }
+            }
+            try (SqlSession session = factoryWithCondition(context -> writeCondition(context,
+                    splitReadonly, false, List.of(100L))).openSession()) {
+                assertEquals(List.of(), session.getMapper(RootMapper.class).ids(0L, 10));
+            }
+        }
+    }
+
+    @Test
+    void testNestedRelationMustCorrelateToImmediateParent() {
+        try (SqlSession session = factoryWithCondition(context -> Condition.of(
+                "EXISTS (SELECT 1 FROM strategy_link p WHERE p.root_id = " + context.column("id")
+                        + " AND NOT EXISTS (SELECT 1 FROM strategy_link child WHERE child.root_id = "
+                        + context.column("id") + "))")).openSession()) {
+            assertThrows(PersistenceException.class, () -> session.getMapper(RootMapper.class).ids(0L, 10));
+        }
+    }
+
+    @Test
+    void testNegatedRelationsDoNotEnableCaseWrappersOrDeeperNesting() {
+        List<Function<QueryContext, Condition>> unsupported = List.of(
+                context -> Condition.of("CASE WHEN EXISTS (SELECT 1 FROM strategy_link p WHERE p.root_id = "
+                        + context.column("id") + ") THEN 0 ELSE 1 END = 1"),
+                context -> Condition.of("EXISTS (SELECT 1 FROM strategy_link p WHERE p.root_id = "
+                        + context.column("id") + " AND NOT EXISTS (SELECT 1 FROM strategy_link c WHERE c.root_id = p.root_id"
+                        + " AND EXISTS (SELECT 1 FROM strategy_link deep WHERE deep.root_id = c.root_id)))"));
+        for (Function<QueryContext, Condition> condition : unsupported) {
+            try (SqlSession session = factoryWithCondition(condition).openSession()) {
+                assertThrows(PersistenceException.class, () -> session.getMapper(RootMapper.class).ids(0L, 10));
+            }
+        }
+    }
+
+    private static Condition writeCondition(QueryContext context,
+                                                                  boolean splitReadonly, boolean splitWritable, List<Long> teams) {
+        Condition writable = Condition.of("1 = 0");
+        List<List<Long>> writableGroups = splitWritable ? teams.stream().map(List::of).toList() : List.of(teams);
+        for (List<Long> group : writableGroups) {
+            writable = writable.or(Condition.of("EXISTS (SELECT 1 FROM strategy_link w WHERE w.root_id = "
+                    + context.column("id") + " AND w.department_id IN (" + placeholders(group.size()) + "))", group.toArray()));
+        }
+        Condition blocked = Condition.of("1 = 0");
+        List<List<Long>> readonlyGroups = splitReadonly ? List.of(List.of(10L), List.of(20L)) : List.of(List.of(10L, 20L));
+        for (List<Long> tenants : readonlyGroups) {
+            List<Object> values = new ArrayList<>(tenants);
+            values.addAll(teams);
+            blocked = blocked.or(new Condition("EXISTS (SELECT 1 FROM strategy_link ro WHERE ro.root_id = "
+                    + context.column("id") + " AND ro.tenant_id IN (" + placeholders(tenants.size()) + ")"
+                    + " AND NOT EXISTS (SELECT 1 FROM strategy_link w WHERE w.root_id = ro.root_id AND w.tenant_id = ro.tenant_id"
+                    + " AND w.department_id IN (" + placeholders(teams.size()) + ")))", values));
+        }
+        return Condition.of(context.column("id") + " = ?", 1L).and(writable).and(blocked.not());
+    }
+
+    private static String placeholders(int size) {
+        return String.join(", ", Collections.nCopies(size, "?"));
+    }
+
     private static void assertRejected(Runnable query, String diagnostic) {
         PersistenceException failure = assertThrows(PersistenceException.class, query::run);
         Throwable cause = failure;
@@ -154,9 +260,16 @@ class DataIsolationRelationIntegrationTests {
     }
 
     private SqlSessionFactory factory(DataIsolationStrategy... extra) {
+        return factoryWithCondition(context -> Condition.of("(" + context.column("id") + " = ? OR EXISTS "
+                + "(SELECT 1 FROM strategy_link l INNER JOIN strategy_department d ON d.id = l.department_id "
+                + "WHERE l.root_id = " + context.column("id") + " AND d.id = ?))", selectedId, departmentId), extra);
+    }
+
+    private SqlSessionFactory factoryWithCondition(Function<QueryContext, Condition> condition,
+                                                  DataIsolationStrategy... extra) {
         FieldDataIsolationStrategy fields = new FieldDataIsolationStrategy(List.of(
                 new DataIsolationStrategy.FieldRule(Root.class, "tenantId", () -> DataIsolationScope.of(tenantId)),
-                new DataIsolationStrategy.FieldRule(Link.class, "tenantId", () -> DataIsolationScope.of(tenantId)),
+                new DataIsolationStrategy.FieldRule(Link.class, "tenantId", () -> DataIsolationScope.ofValues(tenantId == 10L ? relationTenants : List.of(tenantId))),
                 new DataIsolationStrategy.FieldRule(Link.class, "workspaceId", () -> DataIsolationScope.of(1000L)),
                 new DataIsolationStrategy.FieldRule(Department.class, "tenantId", () -> DataIsolationScope.of(tenantId))));
         DataIsolationStrategy rootPermission = new DataIsolationStrategy() {
@@ -167,9 +280,7 @@ class DataIsolationRelationIntegrationTests {
 
             @Override
             public List<Condition> resolve(QueryContext context) {
-                return List.of(Condition.of("(" + context.column("id") + " = ? OR EXISTS "
-                        + "(SELECT 1 FROM strategy_link l INNER JOIN strategy_department d ON d.id = l.department_id "
-                        + "WHERE l.root_id = " + context.column("id") + " AND d.id = ?))", selectedId, departmentId));
+                return List.of(condition.apply(context));
             }
         };
         List<DataIsolationStrategy> strategies = new ArrayList<>(List.of(fields, rootPermission));
@@ -225,6 +336,9 @@ class DataIsolationRelationIntegrationTests {
 
         @Select("SELECT r.id FROM strategy_root r WHERE EXISTS (SELECT 1 FROM strategy_link l WHERE l.root_id=r.id)")
         List<Long> originalExists();
+
+        @Select("SELECT r.id FROM strategy_root r WHERE NOT EXISTS (SELECT 1 FROM strategy_link l WHERE l.root_id=r.id)")
+        List<Long> originalNotExists();
     }
 
     interface LinkMapper extends BaseMapper<Link> {

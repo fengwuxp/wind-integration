@@ -51,9 +51,18 @@ class SelectIsolationRelationTests {
     }
 
     @Test
-    void testRelationMustAppearInPositiveBooleanPosition() {
+    void testTrustedRelationNegationKeepsInnerConstraints() {
         String exists = "EXISTS (SELECT 1 FROM relation_link l WHERE l.root_id = r.id)";
-        for (String expression : List.of("NOT " + exists, "NOT (" + exists + ")", exists + " = FALSE",
+        for (String expression : List.of("NOT " + exists, "NOT (" + exists + ")", "(" + exists + ") IS NOT TRUE")) {
+            BoundSql sql = rewrite(expression);
+            assertTrue(sql.getSql().contains("l.tenant_id"), sql.getSql());
+        }
+    }
+
+    @Test
+    void testRelationCannotHideInsideComparisonCaseOrFunction() {
+        String exists = "EXISTS (SELECT 1 FROM relation_link l WHERE l.root_id = r.id)";
+        for (String expression : List.of(exists + " = FALSE",
                 "CASE WHEN " + exists + " THEN 0 ELSE 1 END = 1", "COALESCE(" + exists + ", FALSE)")) {
             assertRejected(expression);
         }

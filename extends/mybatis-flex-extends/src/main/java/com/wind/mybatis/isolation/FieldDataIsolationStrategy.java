@@ -213,25 +213,38 @@ public final class FieldDataIsolationStrategy implements DataIsolationStrategy {
             }
             List<Condition> branches = new ArrayList<>();
             for (ConditionGroup group : List.copyOf(supplied)) {
-                List<Condition> conditions = new ArrayList<>();
-                for (FieldCondition field : group.fields()) {
-                    if (!registration.properties().contains(field.property())) {
-                        throw new IllegalArgumentException("Isolation group property is not registered: " + field.property());
-                    }
-                    conditions.add(resolveField(context, field));
-                }
-                for (Function<QueryContext, Condition> factory : group.trustedConditions()) {
-                    Condition condition = factory.apply(context);
-                    if (condition == null) {
-                        throw new IllegalStateException("Missing trusted isolation condition");
-                    }
-                    conditions.add(condition);
-                }
-                branches.add(combine(conditions, " AND ", "1 = 1"));
+                branches.add(compileGroup(context, registration.properties(), group));
             }
             result.add(combine(branches, " OR ", "1 = 0"));
         }
         return List.copyOf(result);
+    }
+
+    /**
+     * 编译一条完整分组，以便读取过滤和目标存在性判断复用字段映射与值转换。
+     * 只构造可信参数化条件，不查询数据库；关系结构和参数在拦截器中继续校验。
+     *
+     * @param context 当前实体及实际查询别名
+     * @param properties 允许使用的实体属性
+     * @param group 一条完整 AND 分组，空组为真
+     * @return 参数化分组条件，不包括独立基础隔离
+     */
+    public static Condition compileGroup(QueryContext context, Set<String> properties, ConditionGroup group) {
+        List<Condition> conditions = new ArrayList<>();
+        for (FieldCondition field : group.fields()) {
+            if (!properties.contains(field.property())) {
+                throw new IllegalArgumentException("Isolation group property is not registered: " + field.property());
+            }
+            conditions.add(resolveField(context, field));
+        }
+        for (Function<QueryContext, Condition> factory : group.trustedConditions()) {
+            Condition condition = factory.apply(context);
+            if (condition == null) {
+                throw new IllegalStateException("Missing trusted isolation condition");
+            }
+            conditions.add(condition);
+        }
+        return combine(conditions, " AND ", "1 = 1");
     }
 
     private List<Condition> resolveBaseFields(QueryContext context) {

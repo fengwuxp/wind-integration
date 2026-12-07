@@ -4,10 +4,13 @@ import com.mybatisflex.annotation.Column;
 import com.mybatisflex.annotation.Id;
 import com.mybatisflex.annotation.Table;
 import com.mybatisflex.core.BaseMapper;
+import com.mybatisflex.core.FlexConsts;
 import com.mybatisflex.core.datasource.FlexDataSource;
 import com.mybatisflex.core.mybatis.FlexConfiguration;
 import com.mybatisflex.core.mybatis.FlexSqlSessionFactoryBuilder;
 import com.mybatisflex.core.query.QueryWrapper;
+import com.mybatisflex.core.paginate.Page;
+import com.mybatisflex.core.query.QueryColumn;
 import com.wind.integration.core.context.DataIsolationQueryIgnoreHolder;
 import com.wind.integration.core.model.TenantIsolationObject;
 import com.wind.mybatis.isolation.DataIsolationScope;
@@ -20,6 +23,7 @@ import com.wind.mybatis.isolation.FieldDataIsolationStrategy.FieldCondition;
 import lombok.Getter;
 import lombok.Setter;
 import org.apache.ibatis.annotations.CacheNamespace;
+import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
 import org.apache.ibatis.exceptions.PersistenceException;
@@ -38,7 +42,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static com.wind.integration.core.enums.DataIsolationDimensions.TENANT;
+import static com.mybatisflex.core.query.QueryMethods.distinct;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -238,6 +244,198 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
         assertThrows(IllegalArgumentException.class, () -> invalidInterceptor.validate(invalidFactory.getConfiguration(), Record.class));
     }
 
+    /**
+     * NULL 不命中只读范围；对完整范围取补集时，未赋值记录应仍可命中原可写范围。
+     */
+    @Test
+    void testConditionComplementTreatsNullAsUnmatchedAndKeepsBaseRules() {
+        ConditionGroup readonly = group(values("owner", "alice"));
+        groups = List.of(new ConditionGroup(List.of(), List.of(query ->
+                FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, readonly).not())));
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            assertEquals(List.of(2L, 6L), mapper.ids());
+            assertEquals(2L, mapper.countRows());
+            assertEquals(List.of(6L), mapper.paginate(2, 1, QueryWrapper.create().orderBy("id"))
+                    .getRecords().stream().map(Record::getId).toList());
+            assertEquals(6L, mapper.selectOneById(6L).getId());
+            assertNull(mapper.selectOneById(1L));
+            assertNull(mapper.selectOneById(3L));
+        }
+    }
+
+    @Test
+    void testAndOrCompositionPreservesParameterOrderAndOriginalGroupMeaning() {
+        groups = List.of(new ConditionGroup(List.of(), List.of(query -> {
+            Condition first = FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, group(values("id", 1L)));
+            Condition second = FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, group(values("groupId", "200")));
+            Condition readonly = FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, group(values("owner", "alice")));
+            return first.or(second).and(readonly.not());
+        })));
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            assertEquals(List.of(2L), session.getMapper(RecordMapper.class).ids());
+        }
+    }
+
+    @Test
+    void testComplementOfTrueFalseAndUnknownHasTwoValuedResults() {
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            groups = List.of(new ConditionGroup(List.of(), List.of(query -> Condition.of("1 = 1").not())));
+            assertEquals(List.of(), mapper.ids());
+            groups = List.of(new ConditionGroup(List.of(), List.of(query -> Condition.of("1 = 0").not())));
+            assertEquals(List.of(1L, 2L, 4L, 6L), mapper.ids());
+            groups = List.of(new ConditionGroup(List.of(), List.of(query -> Condition.of("NULL = ?", "unassigned").not())));
+            assertEquals(List.of(1L, 2L, 4L, 6L), mapper.ids());
+        }
+    }
+
+    @Test
+    void testCompiledGroupStillRejectsBadFieldsAndBrokenSourcesBeforeSql() {
+        groups = List.of(new ConditionGroup(List.of(), List.of(query -> Condition.of("1 = 1").or(
+                FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, group(values("unknown", 1L)))))));
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            assertRejected(mapper::ids, "registered");
+            groups = List.of(new ConditionGroup(List.of(), List.of(query -> {
+                ConditionGroup broken = new ConditionGroup(List.of(), List.of(target -> {
+                    throw new IllegalStateException("write condition source unavailable");
+                }));
+                return Condition.of("1 = 1").or(FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, broken));
+            })));
+            assertRejected(mapper::ids, "write condition source unavailable");
+        }
+    }
+
+    @Test
+    void testQueryConditionNarrowsExistingReadGroupsAndDoesNotLeakToAnotherQuery() {
+        groups = List.of(group(values("owner", "alice")));
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            QueryWrapper narrowed = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create().orderBy("id"), Record.class,
+                    context -> Condition.of(context.column("id") + " = ?", 4L));
+            assertEquals(List.of(4L), mapper.selectListByQuery(narrowed).stream().map(Record::getId).toList());
+            QueryWrapper count = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create(), Record.class,
+                    context -> Condition.of(context.column("id") + " = ?", 4L));
+            assertEquals(1L, mapper.selectCountByQuery(count));
+            QueryWrapper outsideRead = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create(), Record.class,
+                    context -> Condition.of(context.column("id") + " = ?", 2L));
+            assertEquals(0L, mapper.selectCountByQuery(outsideRead));
+            QueryWrapper outsideTenant = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create(), Record.class,
+                    context -> Condition.of(context.column("id") + " = ?", 3L));
+            assertEquals(0L, mapper.selectCountByQuery(outsideTenant));
+            assertEquals(List.of(1L, 4L), mapper.selectListByQuery(QueryWrapper.create().orderBy("id"))
+                    .stream().map(Record::getId).toList());
+        }
+    }
+
+    @Test
+    void testRepeatedQueryConditionsIntersectAndPreservePagination() {
+        groups = List.of(ConditionGroup.unrestricted());
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            QueryWrapper selected = QueryWrapper.create().orderBy("id");
+            DataIsolationQueryInterceptor.addCondition(selected, Record.class,
+                    context -> Condition.of(context.column("id") + " IN (?, ?, ?)", 1L, 2L, 4L));
+            DataIsolationQueryInterceptor.addCondition(selected, Record.class,
+                    context -> Condition.of(context.column("owner") + " = ?", "alice"));
+            var page = mapper.paginate(2, 1, selected.clone());
+            assertEquals(2L, page.getTotalRow());
+            assertEquals(List.of(4L), page.getRecords().stream().map(Record::getId).toList());
+            Page<Record> rawCountPage = new Page<>(2, 1);
+            rawCountPage.setOptimizeCountQuery(false);
+            mapper.paginate(rawCountPage, selected.clone());
+            assertEquals(2L, rawCountPage.getTotalRow());
+            assertEquals(List.of(4L), rawCountPage.getRecords().stream().map(Record::getId).toList());
+        }
+    }
+
+    @Test
+    void testQueryConditionForAnotherEntityOrFailedSourceRejectsQuery() {
+        try (SqlSession session = factory(strategy(() -> groups), LinkMapper.class).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            QueryWrapper wrongEntity = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create(), Link.class,
+                    context -> Condition.of(context.column("id") + " = ?", 1L));
+            assertThrows(PersistenceException.class, () -> mapper.selectCountByQuery(wrongEntity));
+            QueryWrapper failed = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create(), Record.class,
+                    context -> { throw new IllegalStateException("query condition unavailable"); });
+            assertRejected(() -> mapper.selectCountByQuery(failed), "query condition unavailable");
+            assertEquals(List.of(1L, 4L), mapper.ids());
+        }
+    }
+
+    @Test
+    void testQueryConditionOnUnmanagedEntityIsNotSkippedByStatementCache() {
+        try (SqlSession session = factory(strategy(() -> groups), LinkMapper.class).openSession()) {
+            LinkMapper mapper = session.getMapper(LinkMapper.class);
+            assertEquals(List.of(1L, 2L, 3L, 4L), mapper.selectListByQuery(QueryWrapper.create().orderBy("id"))
+                    .stream().map(Link::getId).toList());
+            QueryWrapper narrowed = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create().orderBy("id"), Link.class,
+                    context -> Condition.of(context.column("rootId") + " = ?", 1L));
+            assertEquals(List.of(1L, 2L), mapper.selectListByQuery(narrowed).stream().map(Link::getId).toList());
+            QueryWrapper denied = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create().orderBy("id"), Link.class,
+                    context -> Condition.of("1 = 0"));
+            assertEquals(List.of(), mapper.selectListByQuery(denied));
+            assertEquals(4L, mapper.selectCountByQuery(QueryWrapper.create()));
+        }
+    }
+
+    @Test
+    void testAdditionalNegativeRelationStillReceivesInnerBoundaries() {
+        groups = List.of(ConditionGroup.unrestricted());
+        List<FieldRule> base = new ArrayList<>(baseRules());
+        base.add(new FieldRule(Link.class, "tenantId", () -> DataIsolationScope.of(10L)));
+        FieldDataIsolationStrategy fields = FieldDataIsolationStrategy.grouped(base,
+                List.of(new EntityRules(Record.class, PROPERTIES, () -> groups),
+                        new EntityRules(Link.class, Set.of("id"), () -> {
+                            throw new IllegalStateException("independent inner groups must not run");
+                        })));
+        try (SqlSession session = factory(fields, LinkMapper.class).openSession()) {
+            QueryWrapper query = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create().orderBy("id"), Record.class,
+                    context -> Condition.of("EXISTS (SELECT 1 FROM grouped_link l WHERE l.root_id = "
+                            + context.column("id") + " AND l.group_id = ?)", 200L).not());
+            assertEquals(List.of(1L, 4L, 6L), session.getMapper(RecordMapper.class).selectListByQuery(query)
+                    .stream().map(Record::getId).toList());
+        }
+    }
+
+    @Test
+    void testOneQueryConditionAppliesToEveryMatchingUnionLeaf() {
+        groups = List.of(ConditionGroup.unrestricted());
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            QueryWrapper query = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create(), Record.class,
+                    context -> Condition.of(context.column("owner") + " = ?", "bob"));
+            assertEquals(List.of(2L, 2L), mapper.unionWithCondition(query));
+            assertEquals(List.of(1L, 1L, 2L, 2L, 4L, 4L, 6L, 6L), mapper.unionIds());
+        }
+    }
+
+    @Test
+    void testDistinctCountAndPaginationRetainQueryConditionAfterFlexWrapping() {
+        groups = List.of(ConditionGroup.unrestricted());
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            QueryWrapper query = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create().select(distinct(new QueryColumn("owner_key"))), Record.class,
+                    context -> Condition.of(context.column("id") + " = ?", 2L));
+            assertEquals(1L, mapper.selectCountByQuery(query));
+            var page = mapper.paginate(1, 1, query);
+            assertEquals(1L, page.getTotalRow());
+            assertEquals(List.of("bob"), page.getRecords().stream().map(Record::getOwner).toList());
+        }
+    }
+
+    @Test
+    void testConditionAttachedOnlyToUnionBranchIsRejectedRatherThanDiscarded() {
+        groups = List.of(ConditionGroup.unrestricted());
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            QueryWrapper branch = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create().select("id").from(Record.class), Record.class,
+                    context -> Condition.of(context.column("id") + " = ?", 2L));
+            QueryWrapper query = QueryWrapper.create().select("id").from(Record.class).unionAll(branch);
+            assertThrows(PersistenceException.class, () -> session.getMapper(RecordMapper.class).selectObjectListByQuery(query));
+        }
+    }
+
     private FieldDataIsolationStrategy strategy(Supplier<List<ConditionGroup>> supplier) {
         return FieldDataIsolationStrategy.grouped(baseRules(), List.of(new EntityRules(Record.class, PROPERTIES, supplier)));
     }
@@ -316,6 +514,9 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
 
         @Select("SELECT d.id FROM grouped_record d UNION ALL SELECT r.id FROM grouped_record r ORDER BY id")
         List<Long> unionIds();
+
+        @Select("SELECT d.id FROM grouped_record d UNION ALL SELECT r.id FROM grouped_record r ORDER BY id")
+        List<Long> unionWithCondition(@Param(FlexConsts.QUERY) QueryWrapper query);
 
         @Select("SELECT COUNT(*) FROM grouped_record d")
         long countRows();

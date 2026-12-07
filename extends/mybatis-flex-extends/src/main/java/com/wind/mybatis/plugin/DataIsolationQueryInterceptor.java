@@ -1,6 +1,14 @@
 package com.wind.mybatis.plugin;
 
+import com.mybatisflex.core.FlexConsts;
+import com.mybatisflex.core.query.CPI;
+import com.mybatisflex.core.query.QueryTable;
+import com.mybatisflex.core.query.QueryWrapper;
+import com.mybatisflex.core.query.SelectQueryTable;
+import com.mybatisflex.core.query.UnionWrapper;
 import com.wind.mybatis.isolation.DataIsolationStrategy;
+import com.wind.mybatis.isolation.DataIsolationStrategy.Condition;
+import com.wind.mybatis.isolation.DataIsolationStrategy.QueryContext;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.ibatis.cache.CacheKey;
 import org.apache.ibatis.executor.Executor;
@@ -16,14 +24,20 @@ import org.apache.ibatis.plugin.Signature;
 import org.apache.ibatis.session.Configuration;
 import org.apache.ibatis.session.ResultHandler;
 import org.apache.ibatis.session.RowBounds;
+import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 
 /**
  * 在 MyBatis 执行层实现读隔离：在生成查询缓存键前绑定范围，不拦截 INSERT/UPDATE/DELETE。
@@ -47,6 +61,8 @@ import java.util.concurrent.ConcurrentHashMap;
         })
 })
 public final class DataIsolationQueryInterceptor implements Interceptor {
+
+    private static final String ADDITIONAL_CONDITIONS_KEY = DataIsolationQueryInterceptor.class.getName() + ".conditions";
 
     private final List<DataIsolationStrategy> strategies;
 
@@ -88,6 +104,100 @@ public final class DataIsolationQueryInterceptor implements Interceptor {
     public static DataIsolationQueryInterceptor strict(List<? extends DataIsolationStrategy> strategies,
                                                        Set<Class<?>> publicEntities) {
         return new DataIsolationQueryInterceptor(strategies, true, publicEntities);
+    }
+
+    /**
+     * 为本次 Flex 查询附加可信代码生成的条件，与原查询及全部隔离策略取 AND。
+     * 重复调用累加条件；条件应用于所有精确匹配实体的物理表叶查询，不作用于关系内表。
+     * 附加在最终查询对象上；Flex 计数产生的单一 FROM 派生包装会保留条件。
+     * 不支持在 UNION 子分支或 WHERE 子查询上单独附加，检测到这种用法时拒绝查询。
+     * 使用 Flex BaseMapper 查询参数协议：参数为 QueryWrapper，或以 FlexConsts.QUERY 保存查询对象。
+     * 自定义 Mapper 的其他参数名不属于本入口；调用方须使用上述协议并安装本拦截器。
+     * 在该入口中，目标实体未出现在有效叶查询时拒绝执行，不能静默丢弃条件。
+     * 构造函数只按实际查询别名生成参数化条件，不接受外部 SQL，不执行 I/O。
+     *
+     * @param wrapper 本次查询对象；附加内容随该对象保留，不跨请求复用可变授权闭包
+     * @param entityType 已在实际 SqlSessionFactory 登记的精确实体类型
+     * @param condition 可信条件构造函数，失败或返回 null 时拒绝查询
+     * @return 同一个查询对象
+     */
+    @NullMarked
+    public static QueryWrapper addCondition(QueryWrapper wrapper, Class<?> entityType,
+                                             Function<QueryContext, Condition> condition) {
+        Map<Class<?>, List<Function<QueryContext, Condition>>> copied = new LinkedHashMap<>(conditionsOf(wrapper));
+        List<Function<QueryContext, Condition>> conditions = new ArrayList<>(copied.getOrDefault(entityType, List.of()));
+        conditions.add(condition);
+        copied.put(entityType, List.copyOf(conditions));
+        CPI.putContext(wrapper, ADDITIONAL_CONDITIONS_KEY, new AdditionalConditions(Map.copyOf(copied)));
+        return wrapper;
+    }
+
+    @NullMarked
+    static Map<Class<?>, List<Function<QueryContext, Condition>>> additionalConditions(@Nullable Object parameter) {
+        QueryWrapper query;
+        if (parameter instanceof QueryWrapper wrapper) {
+            query = wrapper;
+        } else if (parameter instanceof Map<?, ?> parameters && parameters.containsKey(FlexConsts.QUERY)
+                && parameters.get(FlexConsts.QUERY) instanceof QueryWrapper wrapper) {
+            query = wrapper;
+        } else {
+            return Map.of();
+        }
+        Map<Class<?>, List<Function<QueryContext, Condition>>> result = new LinkedHashMap<>();
+        collectAdditionalConditions(query, true, result, Collections.newSetFromMap(new IdentityHashMap<>()));
+        return result;
+    }
+
+    @NullMarked
+    private static void collectAdditionalConditions(QueryWrapper query, boolean rootQuery,
+                                                     Map<Class<?>, List<Function<QueryContext, Condition>>> result,
+                                                     Set<QueryWrapper> visited) {
+        Map<Class<?>, List<Function<QueryContext, Condition>>> attached = conditionsOf(query);
+        if (!rootQuery && !attached.isEmpty()) {
+            throw new IllegalArgumentException("Query isolation conditions must be attached to the root query");
+        }
+        if (!visited.add(query)) {
+            return;
+        }
+        attached.forEach((entity, conditions) -> result.computeIfAbsent(entity, ignored -> new ArrayList<>()).addAll(conditions));
+        List<QueryTable> tables = CPI.getQueryTables(query);
+        List<UnionWrapper> unions = CPI.getUnions(query);
+        boolean singleBranch = unions == null || unions.isEmpty();
+        QueryWrapper derived = null;
+        if (rootQuery && singleBranch && tables != null && tables.size() == 1 && tables.getFirst() instanceof SelectQueryTable source) {
+            derived = source.getQueryWrapper();
+        }
+        for (QueryWrapper child : CPI.getChildSelect(query)) {
+            collectAdditionalConditions(child, child == derived, result, visited);
+        }
+        if (unions != null) {
+            for (UnionWrapper union : unions) {
+                collectAdditionalConditions(union.getQueryWrapper(), false, result, visited);
+            }
+        }
+    }
+
+    @NullMarked
+    private static Map<Class<?>, List<Function<QueryContext, Condition>>> conditionsOf(QueryWrapper wrapper) {
+        Object value = CPI.getContext(wrapper, ADDITIONAL_CONDITIONS_KEY);
+        if (value == null) {
+            return Map.of();
+        }
+        if (!(value instanceof AdditionalConditions conditions)) {
+            throw new IllegalArgumentException("Invalid query isolation conditions");
+        }
+        return conditions.byEntity();
+    }
+
+    /**
+     * 将可信构造函数与精确实体一起保存在查询中，普通 Map 或字符串不能充当附加条件。
+     *
+     * @param byEntity 每个实体的不可变条件集合
+     * @author wuxp
+     * @since 2026-12-04
+     */
+    @NullMarked
+    private record AdditionalConditions(Map<Class<?>, List<Function<QueryContext, Condition>>> byEntity) {
     }
 
     /**

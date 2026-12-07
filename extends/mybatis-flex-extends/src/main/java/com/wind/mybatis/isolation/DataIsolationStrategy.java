@@ -145,5 +145,33 @@ public interface DataIsolationStrategy extends Ordered {
         public static Condition of(String sql, Object... values) {
             return new Condition(sql, Arrays.asList(values));
         }
+
+        /**
+         * 合并可信条件，保留左右分组及参数顺序，不省略任一条件的校验。
+         */
+        public Condition and(Condition other) {
+            return combine(other, "AND");
+        }
+
+        /**
+         * 合并可信条件的并集；原查询与其他隔离边界仍独立成立。
+         */
+        public Condition or(Condition other) {
+            return combine(other, "OR");
+        }
+
+        /**
+         * 对是否命中取反：原条件为 FALSE 或 SQL UNKNOWN 时均返回 TRUE。
+         * 用于排除匹配集合；不能用普通 NOT 将字段无值误判为命中限制。
+         */
+        public Condition not() {
+            return new Condition("(" + sql + ") IS NOT TRUE", values);
+        }
+
+        private Condition combine(Condition other, String operator) {
+            List<Object> parameters = new ArrayList<>(values);
+            parameters.addAll(other.values());
+            return new Condition("(" + sql + ") " + operator + " (" + other.sql() + ")", parameters);
+        }
     }
 }

@@ -63,6 +63,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.function.Function;
 
 import static net.sf.jsqlparser.parser.CCJSqlParserConstants.K_TABLE;
 
@@ -222,8 +223,10 @@ final class SelectIsolationRewriter {
     }
 
     BoundSql rewrite(MappedStatement statement, BoundSql original) {
+        Map<Class<?>, List<Function<QueryContext, Condition>>> additionalConditions =
+                DataIsolationQueryInterceptor.additionalConditions(original.getParameterObject());
         String sqlText = original.getSql();
-        if (sqlText.equals(unisolatedStatements.get(statement.getId()))) {
+        if (additionalConditions.isEmpty() && sqlText.equals(unisolatedStatements.get(statement.getId()))) {
             logRewriteStatus(statement, "Read isolation skipped: statement={}, reason={}", "cached-unmanaged-query");
             return original;
         }
@@ -241,18 +244,26 @@ final class SelectIsolationRewriter {
         validateSqlTokens(statement, parser[0]);
         QueryShape shape = new QueryShape(root);
         validateQueryAccess(statement, select, shape);
-        if (!hasIsolatedTable(shape)) {
+        if (!hasIsolatedTable(shape) && additionalConditions.isEmpty()) {
             logRewriteStatus(statement, "Read isolation skipped: statement={}, reason={}", "no-matching-strategy");
             cacheUnisolatedQuery(statement, original, select, shape);
             return original;
         }
 
         List<PlainSelect> leaves = collectValidatedLeaves(statement, select, shape);
+        Set<Class<?>> leafEntities = new HashSet<>();
+        for (PlainSelect leaf : leaves) {
+            Table table = (Table) leaf.getFromItem();
+            leafEntities.add(tables.get(simpleName(table.getName())).entity().type());
+        }
+        if (!leafEntities.containsAll(additionalConditions.keySet())) {
+            throw new IllegalArgumentException("Query isolation condition targets an entity absent from root queries: " + statement.getId());
+        }
         BoundSql adapted = MybatisFlexReadParameters.adapt(statement, original);
         ParameterBindings parameters = new ParameterBindings(statement, adapted);
         boolean changed = false;
         for (PlainSelect leaf : leaves) {
-            if (isolateLeaf(statement, leaf, parameters)) {
+            if (isolateLeaf(statement, leaf, parameters, additionalConditions)) {
                 changed = true;
             }
         }
@@ -429,7 +440,8 @@ final class SelectIsolationRewriter {
         }
     }
 
-    private boolean isolateLeaf(MappedStatement statement, PlainSelect query, ParameterBindings parameters) {
+    private boolean isolateLeaf(MappedStatement statement, PlainSelect query, ParameterBindings parameters,
+                                Map<Class<?>, List<Function<QueryContext, Condition>>> additionalConditions) {
         Table table = (Table) query.getFromItem();
         TableBinding binding = tables.get(simpleName(table.getName()));
         String qualifier = table.getAlias() == null ? table.getFullyQualifiedName() : table.getAlias().getName();
@@ -443,6 +455,12 @@ final class SelectIsolationRewriter {
                 Expression grouped = new ParenthesedExpressionList<>(predicate);
                 condition = condition == null ? grouped : new AndExpression(condition, grouped);
             }
+        }
+        for (Function<QueryContext, Condition> factory : additionalConditions.getOrDefault(binding.entity().type(), List.of())) {
+            Condition resolved = Objects.requireNonNull(factory.apply(context), "additional isolation condition");
+            Expression predicate = createIsolationPredicate(statement, resolved, parameters, context);
+            Expression grouped = new ParenthesedExpressionList<>(predicate);
+            condition = condition == null ? grouped : new AndExpression(condition, grouped);
         }
         if (condition == null) {
             return false;

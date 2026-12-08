@@ -1,15 +1,18 @@
 package com.wind.integration.im.controller;
 
 
+import com.wind.common.exception.AssertUtils;
 import com.wind.common.exception.BaseException;
 import com.wind.integration.im.WindImConstants;
 import com.wind.integration.im.connection.LocalSocketClientConnection;
 import com.wind.integration.im.model.request.RouteMessageRequest;
 import com.wind.server.web.restful.RestfulApiRespFactory;
 import com.wind.server.web.supports.ApiResp;
+import com.wind.websocket.SessionMessageValidator;
 import com.wind.websocket.chat.ImmutableChatMessage;
 import com.wind.websocket.command.ImmutableMessageRevokeCommand;
 import com.wind.websocket.command.ImmutableSessionStatusChangedCommand;
+import com.wind.websocket.core.WindSessionMessage;
 import com.wind.websocket.core.WindSocketClientClientConnection;
 import com.wind.websocket.core.WindSocketSessionRegistry;
 import io.swagger.v3.oas.annotations.Hidden;
@@ -38,7 +41,6 @@ public class WindImMessageRouteController {
     @PostMapping(WindImConstants.ROUTE_CHAT_MESSAGE_PATH)
     @Operation(summary = "路由聊天消息")
     public ApiResp<Void> routeChatMessage(@RequestBody RouteMessageRequest<ImmutableChatMessage> request) {
-        log.debug("route chat message = {}", request);
         route(request);
         return RestfulApiRespFactory.ok();
     }
@@ -46,7 +48,6 @@ public class WindImMessageRouteController {
     @PostMapping(WindImConstants.ROUTE_REVOKE_MESSAGE_PATH)
     @Operation(summary = "路由消息撤回指令")
     public ApiResp<Void> routeRevoked(@RequestBody RouteMessageRequest<ImmutableMessageRevokeCommand> request) {
-        log.debug("route revoke message command = {}", request);
         route(request);
         return RestfulApiRespFactory.ok();
     }
@@ -54,12 +55,13 @@ public class WindImMessageRouteController {
     @PostMapping(WindImConstants.ROUTE_SESSION_STATUS_MESSAGE_PATH)
     @Operation(summary = "路由会话状态变更指令")
     public ApiResp<Void> routeSessionStatusChanged(@RequestBody RouteMessageRequest<ImmutableSessionStatusChangedCommand> request) {
-        log.debug("route session status changed command = {}", request);
         route(request);
         return RestfulApiRespFactory.ok();
     }
 
-    private void route(RouteMessageRequest<?> request) {
+    private void route(RouteMessageRequest<? extends WindSessionMessage> request) {
+        SessionMessageValidator.validate(request.payload());
+        AssertUtils.isTrue(request.payload().getSessionId().equals(request.sessionId()), "路由会话与消息会话不符");
         String userId = request.receiveUserId();
         String clientDeviceType = request.receiveClientDeviceType();
         WindSocketClientClientConnection connection = socketSessionRegistry.getSession(request.sessionId()).getUserConnectionWithDeviceType(userId, clientDeviceType);

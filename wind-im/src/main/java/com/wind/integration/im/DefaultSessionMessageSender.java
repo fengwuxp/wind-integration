@@ -40,7 +40,9 @@ public class DefaultSessionMessageSender implements WindSessionMessageSender {
             messageRevokeHandler.accept(command);
         }
 
-        log.debug("Send chat message from  sessionId = {}, formUserId = {}, messageId = {}", message.getSessionId(), message.getSenderId(), message.getId());
+        if (log.isDebugEnabled()) {
+            log.debug("分发会话消息: messageId = {}, sessionId = {}", message.getId(), message.getSessionId());
+        }
         WindSocketSession session = socketSessionRegistry.getSession(message.getSessionId());
         // 广播消息
         session.broadcast(message, Collections.singleton(message.getSenderId()));

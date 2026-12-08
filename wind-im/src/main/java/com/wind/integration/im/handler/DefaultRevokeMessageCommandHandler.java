@@ -6,6 +6,7 @@ import com.corundumstudio.socketio.listener.DataListener;
 import com.wind.common.exception.BaseException;
 import com.wind.common.exception.DefaultExceptionCode;
 import com.wind.common.exception.ExceptionCode;
+import com.wind.websocket.SessionMessageValidator;
 import com.wind.websocket.command.ImmutableMessageRevokeCommand;
 import com.wind.websocket.core.WindSessionMessageSender;
 import jakarta.validation.constraints.NotNull;
@@ -28,15 +29,14 @@ public class DefaultRevokeMessageCommandHandler implements DataListener<Immutabl
 
     @Override
     public void onData(SocketIOClient client, ImmutableMessageRevokeCommand command, AckRequest ackSender) {
-        log.debug("Received revoke command from sessionId = {}, messageId = {}, revokeUserId = {} ", command.sessionId(), command.messageId(), command.revokeUserId());
         try {
+            SessionMessageValidator.validate(command);
             // 发送撤回事件
             sessionMessageSender.sendMessage(command);
             // 发送消息撤回成功 ACK
             ackSender.sendAckData(command.getId());
         } catch (Exception exception) {
-            log.error("消息撤回处理异常: sessionId = {}, messageId = {}, revokeUserId = {}, message = {}", command.sessionId(), command.messageId(), command.revokeUserId(),
-                    exception.getMessage(), exception);
+            log.error("消息撤回处理异常: connectionId = {}, message = {}", client.getSessionId(), exception.getMessage(), exception);
             if (exception instanceof BaseException baseException) {
                 sendRevokeFailEvent(client, baseException.getCode());
             } else {

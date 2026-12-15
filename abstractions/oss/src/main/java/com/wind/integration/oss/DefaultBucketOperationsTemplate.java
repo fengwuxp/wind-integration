@@ -24,6 +24,11 @@ public class DefaultBucketOperationsTemplate implements BucketOperationsTemplate
     }
 
     @Override
+    public WindOssFile uploadFile(String objectKey, InputStream inputStream, String contentType, Map<String, String> metadata) throws WindOSSException {
+        return client.uploadFile(bucketName, objectKey, inputStream, contentType, metadata);
+    }
+
+    @Override
     public InputStream downloadFile(String objectKey) throws WindOSSException {
         return client.downloadFile(bucketName, objectKey);
     }

@@ -64,6 +64,24 @@ public interface WindOssClient {
                            Map<String, String> metadata);
 
     /**
+     * 使用明确的内容类型上传文件，内容类型写入标准 Content-Type，不混入用户元数据。
+     *
+     * <p>保留默认实现以兼容旧客户端；不支持该能力的客户端必须显式失败，不能退回文件名推断。</p>
+     *
+     * @param bucketName  存储桶名称
+     * @param objectKey   对象的键
+     * @param inputStream 文件内容的输入流
+     * @param contentType 已确定的内容类型，不能为空白
+     * @param metadata    用户元数据，允许为 null
+     * @return 文件元数据
+     * @throws UnsupportedOperationException 当前客户端尚未支持显式内容类型
+     */
+    default WindOssFile uploadFile(@NotBlank String bucketName, @NotBlank String objectKey, @NotNull InputStream inputStream,
+                                  @NotBlank String contentType, Map<String, String> metadata) {
+        throw new UnsupportedOperationException("当前 OSS 客户端不支持显式 Content-Type 上传");
+    }
+
+    /**
      * 下载文件从 OSS
      *
      * @param bucketName 存储桶名称

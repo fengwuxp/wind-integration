@@ -243,8 +243,22 @@ public class AlibabaCloudOssClient implements WindOssClient, AutoCloseable {
 
     @Override
     public WindOssFile uploadFile(String bucketName, String objectKey, InputStream inputStream, Map<String, String> metadata) throws WindOSSException {
+        return doUploadFile(bucketName, objectKey, inputStream, null, metadata);
+    }
+
+    @Override
+    public WindOssFile uploadFile(String bucketName, String objectKey, InputStream inputStream, String contentType, Map<String, String> metadata) throws WindOSSException {
+        AssertUtils.hasText(contentType, "上传文件 Content-Type 不能为空白");
+        return doUploadFile(bucketName, objectKey, inputStream, contentType, metadata);
+    }
+
+    private WindOssFile doUploadFile(String bucketName, String objectKey, InputStream inputStream,
+                                     @Nullable String contentType, Map<String, String> metadata) {
         // 覆盖上传
         ObjectMetadata objectMetadata = new ObjectMetadata();
+        if (contentType != null) {
+            objectMetadata.setContentType(contentType);
+        }
         objectMetadata.setUserMetadata(metadata == null ? Collections.emptyMap() : metadata);
         PutObjectResult response = ossClient.putObject(bucketName, objectKey, inputStream, objectMetadata);
         ResponseMessage message = response.getResponse();

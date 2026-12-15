@@ -41,6 +41,23 @@ public interface BucketOperationsTemplate {
     WindOssFile uploadFile(@NotBlank String objectKey, @NotNull InputStream inputStream, Map<String, String> metadata);
 
     /**
+     * 使用明确的内容类型上传文件，内容类型与用户元数据分别传递。
+     *
+     * <p>保留默认实现以兼容旧模板；不支持该能力时显式失败，不退回文件名推断。</p>
+     *
+     * @param objectKey   对象的键
+     * @param inputStream 文件内容的输入流
+     * @param contentType 已确定的内容类型，不能为空白
+     * @param metadata    用户元数据，允许为 null
+     * @return 文件元数据
+     * @throws UnsupportedOperationException 当前模板尚未支持显式内容类型
+     */
+    default WindOssFile uploadFile(@NotBlank String objectKey, @NotNull InputStream inputStream,
+                                  @NotBlank String contentType, Map<String, String> metadata) {
+        throw new UnsupportedOperationException("当前 OSS 模板不支持显式 Content-Type 上传");
+    }
+
+    /**
      * 下载文件从 OSS
      *
      * @param objectKey 对象的键（文件名）

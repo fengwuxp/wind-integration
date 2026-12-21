@@ -13,14 +13,19 @@
 | --- | --- |
 | 同一范围查询列表、详情、计数、聚合、分页、导出 | 返回记录、总数与统计使用相同边界；越界 ID 不可见 |
 | 普通实体仅有 tenantId 字段或 Flex 租户注解 | 补显式 Wind 规则后，生成与手写 SQL 均隔离 |
-| 无 DATA、有效空范围、缺失或非法权限范围 | 按宿主权限合同裁决无 DATA 的行为；分组已准备且为空时无记录，未准备或非法范围须拒绝查询 |
+| 同一租户内的用户甲、乙各有一条记录 | 只配租户时 `strict` 和 `validate` 可通过。追加用户字段规则后，甲的列表、分页总数和按 ID 读取只能命中甲，忽略租户也不移除普通用户字段规则 |
+| 受 DATA 保护的实体已匹配租户规则，但当前主体没有适用授权 | 数据源须同时装配 DATA 分组。列表空、计数为 0、按 ID 读取无结果且对象校验拒绝。单次 `addCondition` 生效不能证明常规查询已受控 |
+| 必要范围未准备、来源异常或输入非法 | 拒绝查询，即使存在恒真分支也一样 |
+| 运营账号切换全部、指定、无权与属性缺失 | 在旧接口折叠为空集合前区分来源。缺少必要身份时拒绝。单独核对平台租户 `0` 的可见性 |
 | 多个合法完整分支 | 保留分支内部的字段/关系配对和 AND，分支间按已裁决语义组合；基础边界与原业务条件继续 AND |
 | 单个/多个目标租户、嵌套上下文、异常退出、线程复用 | 只返回获准范围，退出后恢复，不残留前次身份 |
 | 忽略一个或多个内置维度 | 只移除对应字段条件，普通字段和权限策略仍生效；退出后恢复 |
-| 根记录合法、关系记录跨租户或团队 | 不能通过越界关系分支获得访问 |
+| 两个获准租户各有相同业务编号，仅其中一个具备成员关系 | 校验内表自身范围和内外表租户相等。正向关联只命中有关系的一条，排除时只保留另一条 |
+| 关系排除的依据为空、缺失或不可用 | 确认没有排除项才可保留全部已获准对象。必要事实未知须拒绝，不能让 `NOT EXISTS` 对空子查询恒真 |
 | 工单转派、部门移动、新增下级或任职到期 | 在约定的范围重算与缓存策略下反映变化，提交人含义保持不变 |
 | 不支持的 SQL、范围供应失败或解析失败 | 查询失败，不回退为无隔离 SQL |
 | 租户字段填充及 UPDATE/DELETE | 原生租户能力退役后，独立写入机制仍限制合法目标 |
+| 批量修改中混入同租户、不同归属的不可写目标 | 业务写入口拒绝整批并核对无变更。查询插件不限制 DML，只有 Flex 租户条件时仍可能命中同租户其他用户的数据 |
 
 目标数据库上的插件组合、类型处理器、关系时效和查询计划由消费应用验证。字段范围能正确转换成 SQL，不代表主体资格、引用有效性或写操作已经通过授权。
 
@@ -78,7 +83,7 @@ INFO 不记录逐次查询；DEBUG 和 WARN 不输出 SQL、参数值、授权�
 | `Ambiguous isolation rules` | 是否有互不包含的接口规则同时匹配同一维度 |
 | `Conflicting isolation mappings for table` | 同工厂同名表的实体与规则是否一致 |
 | `Isolation strategy does not support relation queries` | 内表适用策略是否明确实现 resolveRelation |
-| `Unsupported isolation relation predicate` | 正向 EXISTS、别名、列映射、AND 关联键和子查询形态 |
+| `Unsupported isolation relation predicate` | EXISTS 或 NOT EXISTS、别名、列映射、AND 关联键和子查询形态 |
 | `Read isolation supports single-table SELECT only` | 原查询是否有不受支持的 JOIN、子查询或分页结构 |
 | `Cannot parse query` / `Unsupported parameter placement` | 脱敏 SQL、参数映射及实际插件顺序 |
 | `Unsupported SQL comment syntax` | 是否包含可执行、嵌套或歧义注释，以及未引用的 `#`；改用受支持的注释形式 |
@@ -111,7 +116,8 @@ mvn -o -pl tests -am clean verify \
 | --- | --- |
 | [上下文](../../core/src/test/java/com/wind/integration/core/context/DataIsolationContextHolderTests.java)、[查询忽略](../../core/src/test/java/com/wind/integration/core/context/DataIsolationQueryIgnoreHolderTests.java) | 嵌套、异常恢复、线程复用、传播边界及租户 Long 兼容 |
 | [查询隔离](../../tests/src/test/java/com/wind/mybatis/isolation/DataIsolationQueryInterceptorIntegrationTests.java) | 查询形态、参数、插件链、缓存、分页与游标 |
-| [字段策略](../../tests/src/test/java/com/wind/mybatis/plugin/FieldDataIsolationStrategyIntegrationTests.java)、[字段配置](../../tests/src/test/java/com/wind/mybatis/plugin/FieldDataIsolationStrategyConfigurationTests.java) | 显式规则、覆盖选择、实体属性、并集及忽略边界 |
+| [字段策略](../../tests/src/test/java/com/wind/mybatis/plugin/FieldDataIsolationStrategyIntegrationTests.java)、[字段配置](../../tests/src/test/java/com/wind/mybatis/plugin/FieldDataIsolationStrategyConfigurationTests.java) | 显式用户规则、租户与用户组合、实体属性、并集及忽略边界 |
+| [完整分组与附加条件](../../tests/src/test/java/com/wind/mybatis/plugin/FieldDataIsolationStrategyGroupedIntegrationTests.java) | 同租户关联与排除、空范围与来源缺失 |
 | [覆盖校验](../../tests/src/test/java/com/wind/mybatis/plugin/DataIsolationCoverageIntegrationTests.java) | 严格模式、公共声明、未知表、启动校验及旧构造兼容 |
 | [注释边界](../../tests/src/test/java/com/wind/mybatis/plugin/SqlCommentIsolationIntegrationTests.java) | 原 SQL/策略条件、完整尾注释、JDBC 前拒绝及字面量兼容 |
 | [复合查询](../../tests/src/test/java/com/wind/mybatis/plugin/CompositeSelectIsolationIntegrationTests.java) | 派生计数、UNION、参数顺序、不同分支的范围和拒绝形态 |

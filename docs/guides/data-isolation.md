@@ -177,18 +177,20 @@ public SmartInitializingSingleton validateDataIsolation(
 
 确实无需隔离的字典等实体可通过 `Set.of(PublicDictionaryEntity.class)` 声明；它们仍须有 BaseMapper。纯字面量 SELECT 不需要实体。公共声明按插件实例固定，多工厂若分类不同，应分别组装插件。requiredEntities 可直接从应用已有资源登记中提取，不必再维护一份平行清单。
 
-严格模式证明查询对象已分类、要求实体有策略，不能判断任意策略是否写对了租户或团队条件。普通实体只有 ownerId 规则时，不会自动补 tenantId；基础边界仍须由策略负责。实体、属性、安装问题可在启动时暴露；动态 SQL 支持形态还需通过真实查询验证。
+严格模式检查实体是否已分类，`validate` 要求指定实体至少命中一条策略。例如租户规则已经匹配，漏配用户规则时启动校验仍可通过。用同租户、不同用户的两条记录验证列表、计数和按 ID 查询，再核对权限模块的对象判断。各数据源分别验证，详见[接入验证](../reference/data-isolation-diagnostics.md#接入时验证什么)。
 
 **与 Flex 原生租户隔离配合**
 
 保留 Flex 租户能力时，使用 `new FieldDataIsolationStrategy(rules)` 显式配置非租户维度，保留原 TenantFactory 与租户列元数据。同一实体的租户填充选择一种来源，不重复注册 Wind 租户监听器。Flex 的租户忽略与 Wind 的维度忽略分别生效；Wind 不会因为保留原生租户就跳过 SQL 支持范围检查。
 
-需要明确迁移到 Wind 承担租户读取隔离时，再执行以下步骤。
+运营账号的当前租户可能是平台 `0`，可读租户却是 `101、102`。若 Flex 已按获准集合过滤，再启用 Wind 默认租户规则会把查询额外限定到 `0`。平台数据是否可见应按资源确定，不能统一给允许集合补 `0`。
 
-显式选择的字段规则和自定义策略可在原生 TenantFactory 未启用时独立执行。迁移在应用装配处完成：
+迁移前，在授权来源处区分“明确允许全部”“明确无权”和“缺少必要身份或范围”。旧接口若用同一个空集合表示全部和缺失，先保留原始授权结论，再转换为字段范围。仅明确允许当前边界内全部数据时才可使用 `unrestrictedScope()`，并保留独立的边界条件。无权传空范围，必要事实未知则拒绝查询。
+
+准备由 Wind 接管租户读取时，按以下步骤在隔离环境验证。
 
 1. 核对各 SqlSessionFactory 中的受保护实体和查询入口，包括生成 SQL、XML/注解 SQL、计数、详情及导出。启用严格模式和启动校验；仅有 `@Column(tenantId = true)` 的实体需要补 Wind 接口或显式字段规则。
-2. 为每类实体配置独立的租户、工作空间等边界，再追加业务权限策略；`noBinding` 只能省略 RBAC 条件。字段规则示例见[配置字段与允许范围](#配置字段与允许范围)。
+2. 为每类实体配置独立的租户、工作空间等边界，再追加业务权限策略。受 DATA 控制的资源无适用授权时，提供[空分组列表](#完整字段分组)，不能省略策略或返回恒真分支。
 3. 在应用启动配置中停用 TenantFactory Bean 及 `TenantManager.setTenantFactory(...)` 等原生注册入口，确认初始化结束后原生租户工厂未启用。不要在每次请求中切换全局工厂，也不要让 Wind 重写器识别、删除旧租户条件。原有租户填充及 UPDATE/DELETE 约束须同时有明确承接，见[插入监听器](mybatis-flex.md#insert-listeners)。
 4. 在原生租户过滤关闭的配置下，验证生成 SQL 与手写 SQL 的可见范围一致，并覆盖缺上下文、无 DATA、空范围、多租户切换和临时忽略。检查方法见[接入验证与排障](../reference/data-isolation-diagnostics.md)。
 
@@ -296,6 +298,15 @@ FieldDataIsolationStrategy fields = FieldDataIsolationStrategy.withDefaults(List
 ```
 
 `ownerScopes` 是应用提供的 `Supplier<DataIsolationScope>`，读取本次可信范围。该规则与默认维度取 AND，不受内置维度忽略影响。
+
+要限制为记录所属用户，可为实现 `UserIsolationObject` 的实体显式配置普通字段规则。以下配置保留 Flex 的租户过滤，`userScopes` 由应用提供，类型为 `Supplier<DataIsolationScope>`。
+
+```java
+FieldDataIsolationStrategy users = new FieldDataIsolationStrategy(List.of(
+        new FieldRule(UserIsolationObject.class, "userId", userScopes)));
+```
+
+`UserIsolationObject` 和 `SettableUserIsolationObject` 位于 `com.wind.integration.core.model`。前者声明用户归属，后者允许赋值。两者都不会自动启用查询或插入填充。若还需要 Wind 的四个内置维度，可将用户规则传给 `withDefaults`。只约束某个实体时使用实体类型与实际持久化属性；创建人、处理人和所属用户的含义由业务确认。
 
 已有实体没有实现隔离接口时，可直接配置它的持久属性。例如 `LegacyOrderEntity` 保存 tenantId 和 organizationId：
 
@@ -455,7 +466,7 @@ UNION 的各分支分别调用根查询策略，同一实体出现多次也会�
 
 FieldRule 本身不决定 AND/OR、覆盖或忽略，消费它的策略负责这些语义。FieldDataIsolationStrategy 的基础 FieldRule 按 AND 执行；新增 EntityRules 的完整分组在组内 AND、组间 OR，最后再与基础规则 AND。元数据映射及 Condition 参数列表会复制为不可修改集合，但参数对象本身不做深拷贝。
 
-策略与其返回的多个 Condition 都取 AND，优先级不覆盖已有条件。需要 OR 时，应在一个 Condition 中保留完整分组：
+`getOrder()` 只控制策略执行顺序。各策略及其返回的多个 `Condition` 都取 AND。需要 OR 时，在同一个条件中保留完整分组。
 
 ```java
 return List.of(Condition.of(
@@ -497,7 +508,7 @@ AND 租户、工作空间等基础边界
 AND（同一资源、同一授权作用域内的有效权限分支并集）
 ```
 
-范围合并规则由权限产品及其裁决层定义，Wind 负责执行最终条件。完整分支内部可以取 AND，合法分支之间可以取 OR；不能先把各维度分别合并再组合，否则会形成原授权不存在的交叉配对。多个角色的结果应先由上游裁决，再交给权限策略；不能为每个角色安装一个策略，否则会被 AND 成交集。
+权限模块先核对主体、应用和授权分配的工作空间，选出本次操作适用的规则。例如专属规则优先、通用规则仅兜底时，命中专属规则后就不再加入通用规则。Wind 执行上游裁决后的条件。完整分支内部可以取 AND，合法分支之间可以取 OR；不能先把各维度分别合并再组合，否则会形成原授权不存在的交叉配对。多个角色的结果应先由上游裁决，再交给权限策略；不能为每个角色安装一个策略，否则会被 AND 成交集。
 
 查询链路分为三个责任明确的步骤：权限入口确认本次操作并准备范围；权限策略通过供应契约取得范围、转换条件；拦截器在列表、计数、聚合和分页之前执行这些约束。供应者读取已经准备好的结果，不在 resolve 中查询角色表、调用远程权限服务或重新解析部门树。查到记录仍不代表已经取得修改、删除或其他动作权限。
 
@@ -529,9 +540,9 @@ AND（同一资源、同一授权作用域内的有效权限分支并集）
 
 参数保持对应分支的顺序；不能改成两个独立的 IN 集合，也不能把分支内字段分别 OR。实际条件中的列限定名由 QueryContext.column 取得，值始终参数化绑定。
 
-例如，主体获授租户 T 全部只读、T 内团队 A 可读写时，A 内可读写，T 内 A 以外仍可读、不可写。RBAC 按操作、目标归属及完整绑定裁决，业务更新只消费这次写裁决。Wind 执行最终读取分组。合法范围没有匹配记录时返回空结果，未准备或无法解释的规则应在权限入口或规则供应者处报错。
+以正向授权为例，`READ_ONLY` 贡献读范围，`READ_WRITE` 同时贡献读和写范围。租户 T 全部只读、其中团队 A 可读写时，T 内均可读，只有 A 可写。反过来，已有 T 全部可写，再授予 A 只读，也不会撤销原来的写权限。
 
-读取插件和插入字段填充不承担写入鉴权。修改、删除、创建及转派由原业务用例消费 WRITE 结果，在必要的事务、版本和前后置检查中执行；不能把 SELECT 可见性作为写权限证明。
+单条授权若排除了某些对象，应在该分支内表达，其他有效授权仍可命中。所有授权都必须遵守的限制应在分支外取交。禁止自审等动作限制由业务在办理时核验，不应从查询列表中直接删去申请人有权查看的记录。
 
 员工部门、工单处理人等关系，由数据所属模块登记真实字段、有效期和目标边界，并在权限准备阶段核对有效性。应用将范围供应者与策略接入实际 SqlSessionFactory 后，还需用自身的业务入口验证读取范围、写入授权和关系变化。
 
@@ -553,7 +564,7 @@ import java.util.function.Supplier;
 
 static FieldDataIsolationStrategy orderVisibility(Supplier<Long> preparedUserIds) {
     return FieldDataIsolationStrategy.grouped(List.of(), List.of(new EntityRules(
-            OrderEntity.class, Set.of("id", "ownerId"), () -> {
+            OrderEntity.class, Set.of("id", "tenantId", "ownerId"), () -> {
                 Long userId = Objects.requireNonNull(preparedUserIds.get(), "缺少可信用户");
                 ConditionGroup owned = new ConditionGroup(
                         List.of(FieldCondition.ofValues("ownerId", List.of(userId))), List.of());
@@ -562,6 +573,7 @@ static FieldDataIsolationStrategy orderVisibility(Supplier<Long> preparedUserIds
                     String alias = "member".equalsIgnoreCase(outer) ? "member_scope" : "member";
                     return Condition.of("EXISTS (SELECT 1 FROM t_order_member " + alias
                             + " WHERE " + alias + ".order_id = " + query.column("id")
+                            + " AND " + alias + ".tenant_id = " + query.column("tenantId")
                             + " AND " + alias + ".user_id = ?)", userId);
                 }));
                 return List.of(owned, member);
@@ -569,7 +581,11 @@ static FieldDataIsolationStrategy orderVisibility(Supplier<Long> preparedUserIds
 }
 ```
 
-该示例要求应用登记订单实体和订单成员实体的 BaseMapper；成员实体的物理表为 t_order_member，包含 order_id、user_id 及业务需要的归属列。成员实体应通过接口或显式字段规则配置独立租户、工作空间等边界。固定表名、列名来自数据所属模块，不能来自运行时用户输入；成员关系是否有效、是否有状态或时间约束，由该模块在条件中补齐。
+`orderVisibility` 的 `grouped(List.of(), ...)` 只提供 DATA 分组。订单和成员实体均须登记 BaseMapper，并分别配置基础隔离。示例中成员表为 `t_order_member`，列名来自业务模块，用户 ID 通过参数绑定。若关系还有有效期、状态或团队要求，须在同一条关系记录上核对。
+
+**允许范围与同一归属要分别验证。** 假设租户 101、102 均可见，两边都有订单 8，只有 102 存在当前用户的成员关系。只按订单号关联会让 101 的订单也命中，因此示例还要求内外表租户相等。Wind 追加的内表不一定已有 Flex 租户条件，须为成员实体配置独立的基础字段规则。
+
+使用 `NOT EXISTS` 前先确认必要的关系事实完整可查。若内表范围为空，子查询始终查不到行，取反后所有外层记录都满足这个条件。只有业务确认排除集合确实为空时才能这样处理。缺少必要身份、范围加载失败或无法核实关系时应抛错。供应者直接返回 `null` 会拒绝查询，`DataIsolationScope.of(null)` 却会产生空范围，不可用于表示上述失败。标量 `Condition.not()` 也会把 SQL 的 UNKNOWN 视为未命中。
 
 插件校验关系结构后，对每张内表的全部适用策略调用 resolveRelation，将返回条件 AND 到该 EXISTS 的 WHERE 中。原策略参数与内表参数最后按完整 SQL 的占位符顺序绑定。
 
@@ -594,7 +610,7 @@ public List<Condition> resolveRelation(QueryContext context) {
 
 策略生成的关系条件限于：
 
-- 单层正向 `EXISTS (SELECT 1 ...)`，位于 AND、OR、括号组成的布尔表达式中；不能用 NOT、CASE 或比较表达式反转结果。
+- 可信策略可用 `EXISTS (SELECT 1 ...)` 判断成员关系，用 `NOT EXISTS` 排除关系。两者均须处于布尔条件中，不能嵌入 CASE 或比较表达式。原业务 SQL 的限制见下节。
 - 内表须有已登记 BaseMapper、明确且不遮蔽外层的别名；列须带表限定并匹配登记元数据，不支持跨 schema。
 - 内层 WHERE 必须有独立成立的“外层列 = 内层列”条件。只在 OR 分支里出现的等式不算有效关联。
 - 子查询最多一个 JOIN/INNER JOIN，且有一个 ON 条件。不支持外连接、嵌套/标量子查询、UNION、CTE、分组、排序、分页或锁。
@@ -658,7 +674,9 @@ ORDER BY r.id LIMIT ? OFFSET ?
 
 插件只处理 SELECT；租户、环境、测试标记和工作空间的插入填充见[插入监听器](mybatis-flex.md#insert-listeners)。环境缺失或为空白时拒绝插入。租户、工作空间缺少对应上下文时保留实体值，业务入口负责校验预填归属。
 
-应用通过租户插入监听器填充当前归属，并继续负责写权限校验，无需为保留填充而启用原生租户过滤。读取一个获准的多租户集合，不表示允许向该集合中的任意租户写入；写入目标须由具体操作的可信上下文确定。读插件对 INSERT/UPDATE/DELETE 直通，即使更新前曾读到对象，实际更新或删除仍须带必要的归属和业务条件。
+写入目标由本次操作的可信上下文确定。要求归属的新增操作先核实归属，再执行插入，由 Flex 触发已注册的监听器。查询插件对 INSERT、UPDATE、DELETE 直通。修改、删除时应在实际写入条件中保留目标归属、状态和必要的版本约束，并检查影响行数。
+
+批量操作应先确认完整、非空的目标集合，逐个或分批核对所有目标的写权限。要求整批成功时，在同一事务内执行，任一目标无权或写入结果不符就拒绝或回滚。不能用受读权限过滤后的剩余 ID 代替原目标集。
 
 **范围变化与查询缓存**
 

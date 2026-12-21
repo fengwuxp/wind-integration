@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static com.wind.integration.core.enums.DataIsolationDimensions.TENANT;
@@ -194,6 +195,34 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
             assertEquals(1L, mapper.countRows());
             assertEquals(List.of(2L, 2L), mapper.unionIds());
             assertThrows(PersistenceException.class, () -> session.getMapper(LinkMapper.class).selectListByQuery(QueryWrapper.create()));
+        }
+    }
+
+    /**
+     * 记录 1 和 5 分属租户 10 和 20，组号均为 100，只有租户 10 存在排除关系。
+     * 排除范围确认为空时保留两条记录，必要范围缺失时必须拒绝整次查询。
+     */
+    @Test
+    void testNegativeRelationRequiresSameTenantAndKnownScope() {
+        DataIsolationScope tenants = DataIsolationScope.ofValues(List.of(10L, 20L));
+        var exclusionTenants = new AtomicReference<>(tenants);
+        List<FieldRule> base = List.of(
+                new FieldRule(Record.class, "tenantId", () -> tenants),
+                new FieldRule(Record.class, "active", () -> DataIsolationScope.of(true)),
+                new FieldRule(Link.class, "tenantId", exclusionTenants::get));
+        ConditionGroup allowed = new ConditionGroup(List.of(values("groupId", 100L)), List.of(query ->
+                Condition.of("NOT EXISTS (SELECT 1 FROM grouped_link l WHERE l.group_id = " + query.column("groupId")
+                        + " AND l.tenant_id = " + query.column("tenantId") + ")")));
+        EntityRules rules = new EntityRules(Record.class, PROPERTIES, () -> List.of(allowed));
+
+        try (SqlSession session = factory(FieldDataIsolationStrategy.grouped(base, List.of(rules)), LinkMapper.class).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            assertEquals(List.of(5L), mapper.ids());
+            assertEquals(1L, mapper.countRows());
+            exclusionTenants.set(DataIsolationScope.ofValues(List.of()));
+            assertEquals(List.of(1L, 5L), mapper.ids());
+            exclusionTenants.set(null);
+            assertRejected(mapper::ids, "Missing isolation scope");
         }
     }
 

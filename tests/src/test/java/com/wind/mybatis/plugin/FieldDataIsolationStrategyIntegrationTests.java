@@ -13,6 +13,7 @@ import com.wind.integration.core.context.DataIsolationContextHolder;
 import com.wind.integration.core.context.DataIsolationQueryIgnoreHolder;
 import com.wind.integration.core.model.TenantIsolationObject;
 import com.wind.integration.core.model.TestDataIsolationObject;
+import com.wind.integration.core.model.UserIsolationObject;
 import com.wind.mybatis.isolation.DataIsolationScope;
 import com.wind.mybatis.isolation.DataIsolationStrategy.FieldRule;
 import com.wind.mybatis.isolation.DataIsolationStrategy;
@@ -33,6 +34,7 @@ import javax.sql.DataSource;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -60,8 +62,10 @@ class FieldDataIsolationStrategyIntegrationTests {
         dataSource = new UnpooledDataSource("org.h2.Driver", "jdbc:h2:mem:field_strategy_"
                 + DATABASE_SEQUENCE.incrementAndGet() + ";MODE=MySQL;DB_CLOSE_DELAY=-1", "sa", "");
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("CREATE TABLE field_scoped_item (id BIGINT PRIMARY KEY, tenant_id BIGINT, owner_key VARCHAR(64), department_id BIGINT)");
-            statement.execute("INSERT INTO field_scoped_item VALUES (1,10,'alice',100),(2,10,'bob',100),(3,20,'alice',100),(4,10,'alice',200)");
+            statement.execute("CREATE TABLE field_scoped_item (id BIGINT PRIMARY KEY, tenant_id BIGINT, owner_key VARCHAR(64), "
+                    + "department_id BIGINT, user_key BIGINT)");
+            statement.execute("INSERT INTO field_scoped_item VALUES (1,10,'alice',100,7),(2,10,'bob',100,8),"
+                    + "(3,20,'alice',100,7),(4,10,'alice',200,NULL)");
             statement.execute("CREATE TABLE field_plain_item (id BIGINT PRIMARY KEY, owner_key VARCHAR(64), department_id BIGINT)");
             statement.execute("INSERT INTO field_plain_item VALUES (1,'alice',100),(2,'bob',100),(3,'alice',200)");
         }
@@ -81,6 +85,37 @@ class FieldDataIsolationStrategyIntegrationTests {
                 assertNull(mapper.selectOneById(2L));
                 assertNull(mapper.selectOneById(3L));
                 assertEquals(List.of(1L, 4L), mapper.annotatedIds());
+            }
+        });
+    }
+
+    /**
+     * 严格模式下租户规则已满足实体覆盖检查。显式配置用户规则后，忽略租户仍只允许读取用户 7 的记录。
+     */
+    @Test
+    void testStrictTenantCoverageRequiresExplicitUserRuleForUserIsolation() {
+        var defaults = DataIsolationQueryInterceptor.strict(List.of(FieldDataIsolationStrategy.withDefaults(List.of())), Set.of());
+        SqlSessionFactory tenantOnly = factory(defaults, ScopedMapper.class);
+        defaults.validate(tenantOnly.getConfiguration(), ScopedItem.class);
+
+        FieldRule user = new FieldRule(UserIsolationObject.class, "userId", () -> DataIsolationScope.of(7L));
+        var fields = FieldDataIsolationStrategy.withDefaults(List.of(user));
+        SqlSessionFactory tenantAndUser = factory(DataIsolationQueryInterceptor.strict(List.of(fields), Set.of()), ScopedMapper.class);
+
+        DataIsolationContextHolder.runWithTenant(10L, () -> {
+            try (SqlSession session = tenantOnly.openSession()) {
+                assertEquals(List.of(1L, 2L, 4L), scopedIds(session.getMapper(ScopedMapper.class)));
+            }
+            try (SqlSession session = tenantAndUser.openSession()) {
+                ScopedMapper mapper = session.getMapper(ScopedMapper.class);
+                assertEquals(List.of(1L), scopedIds(mapper));
+                assertEquals(1L, mapper.selectCountByQuery(QueryWrapper.create()));
+                assertEquals(7L, mapper.selectOneById(1L).getUserId());
+                assertNull(mapper.selectOneById(2L));
+                assertNull(mapper.selectOneById(3L));
+                assertNull(mapper.selectOneById(4L));
+                DataIsolationQueryIgnoreHolder.runIgnoring(() -> assertEquals(List.of(1L, 3L), scopedIds(mapper)), TENANT);
+                assertEquals(List.of(1L), scopedIds(mapper));
             }
         });
     }
@@ -401,10 +436,12 @@ class FieldDataIsolationStrategyIntegrationTests {
     @Getter
     @Setter
     @Table("field_scoped_item")
-    static class ScopedItem implements TenantIsolationObject<Long> {
+    static class ScopedItem implements TenantIsolationObject<Long>, UserIsolationObject<Long> {
         @Id
         private Long id;
         private Long tenantId;
+        @Column("user_key")
+        private Long userId;
         @Column("owner_key")
         private String ownerId;
         private Long departmentId;

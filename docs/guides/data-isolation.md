@@ -64,7 +64,7 @@ public class OrderEntity implements TenantIsolationObject<Long>,
 
 **注册插件**
 
-使用 MyBatis-Flex Spring Boot Starter 创建工厂时，在应用配置中声明策略和插件。以下示例明确选择全部四个内置维度：
+使用 MyBatis-Flex Spring Boot Starter 创建工厂时，在应用配置中声明策略和插件。以下示例启用四个默认维度。
 
 ```java
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy;
@@ -95,6 +95,8 @@ public class DataIsolationConfiguration {
 | `WORKSPACE` | `WorkspaceIsolationObject` | `workspaceId` | 空范围，无可见记录 |
 | `ENVIRONMENT` | `EnvIsolationObject` | `env` | 空范围，无可见记录 |
 | `TEST_DATA` | `TestDataIsolationObject` | `testData` | 按 `false` 查询正式数据 |
+
+用户归属 `USER` 可通过 `FieldRule.forDimension` 显式启用，`withDefaults` 不自动添加用户条件。
 
 一个实体可以实现多个接口，但只有已配置且匹配的规则才生效，多个条件取 AND。只声明同名字段或 `@Column(tenantId = true)` 不会自动启用 Wind 规则；不采用接口约定的实体可配置[配置字段与允许范围](#配置字段与允许范围)的普通字段规则。
 
@@ -165,7 +167,7 @@ public SmartInitializingSingleton validateDataIsolation(
 }
 ```
 
-示例使用 `org.springframework.beans.factory.SmartInitializingSingleton` 和 `org.apache.ibatis.session.SqlSessionFactory`；List、Set 来自 java.util。strategies 是完整策略集合，须单独声明 FieldDataIsolationStrategy 及所需业务策略 Bean。明确使用四个内置维度时，可将 `List.of(FieldDataIsolationStrategy.withDefaults(List.of()))` 传给 strict。
+示例使用 `org.springframework.beans.factory.SmartInitializingSingleton` 和 `org.apache.ibatis.session.SqlSessionFactory`；List、Set 来自 java.util。strategies 是完整策略集合，须单独声明 FieldDataIsolationStrategy 及所需业务策略 Bean。明确使用四个默认维度时，可将 `List.of(FieldDataIsolationStrategy.withDefaults(List.of()))` 传给 strict。
 
 | 检查 | 严格模式行为 |
 | --- | --- |
@@ -233,11 +235,11 @@ executor.execute(ContextPropagationTaskDecorator.of().decorate(() -> {
 
 ### 配置字段与允许范围
 
-`FieldDataIsolationStrategy` 提供显式规则构造，以及主动选择内置四维的工厂方法：
+`FieldDataIsolationStrategy` 提供显式规则构造，以及主动选择默认四维的工厂方法：
 
 | 构造方式 | 生效规则 |
 | --- | --- |
-| `FieldDataIsolationStrategy.withDefaults(customRules)` | 明确启用四个内置维度，自定义维度规则优先；普通字段规则额外追加 |
+| `FieldDataIsolationStrategy.withDefaults(customRules)` | 明确启用四个默认维度，自定义维度规则优先；普通字段规则额外追加 |
 | `new FieldDataIsolationStrategy(rules)` | 仅使用显式规则，不补默认维度；可用第二个构造参数指定顺序 |
 | `FieldDataIsolationStrategy.grouped(baseRules, registrations)` | 基础规则 AND 已登记实体的完整分组；分组内 AND、分组间 OR，不补默认维度 |
 
@@ -299,14 +301,31 @@ FieldDataIsolationStrategy fields = FieldDataIsolationStrategy.withDefaults(List
 
 `ownerScopes` 是应用提供的 `Supplier<DataIsolationScope>`，读取本次可信范围。该规则与默认维度取 AND，不受内置维度忽略影响。
 
-要限制为记录所属用户，可为实现 `UserIsolationObject` 的实体显式配置普通字段规则。以下配置保留 Flex 的租户过滤，`userScopes` 由应用提供，类型为 `Supplier<DataIsolationScope>`。
+**按所属用户隔离**
+
+`DataIsolationDimensions.USER` 匹配 `UserIsolationObject` 及其子接口 `SettableUserIsolationObject`。仅当实体的用户字段确实表示数据归属时才启用。用户 ID 由可信入口绑定，独立于当前登录账号和操作人。以下示例由 Flex 继续负责租户隔离。
 
 ```java
+import com.wind.integration.core.context.DataIsolationContextHolder;
+import com.wind.mybatis.isolation.DataIsolationScope;
+import com.wind.mybatis.isolation.DataIsolationStrategy.FieldRule;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy;
+
+import java.util.List;
+import java.util.Map;
+
+import static com.wind.integration.core.enums.DataIsolationDimensions.USER;
+
+// 将此策略装入实际查询工厂。未绑定用户时，示例中的 of(null) 产生空范围。
 FieldDataIsolationStrategy users = new FieldDataIsolationStrategy(List.of(
-        new FieldRule(UserIsolationObject.class, "userId", userScopes)));
+        FieldRule.forDimension(USER, "userId",
+                () -> DataIsolationScope.of(DataIsolationContextHolder.getDataIsolationDimensionId(USER)))));
+
+// 在请求入口绑定已核准的归属用户，回调结束后恢复外层值。
+DataIsolationContextHolder.runWith(Map.of(USER, userId), query);
 ```
 
-`UserIsolationObject` 和 `SettableUserIsolationObject` 位于 `com.wind.integration.core.model`。前者声明用户归属，后者允许赋值。两者都不会自动启用查询或插入填充。若还需要 Wind 的四个内置维度，可将用户规则传给 `withDefaults`。只约束某个实体时使用实体类型与实际持久化属性；创建人、处理人和所属用户的含义由业务确认。
+若还需 Wind 默认的租户、工作空间、环境和测试数据约束，将同一条规则传给 `withDefaults`。临时忽略 `USER` 只移除标注该维度的条件。普通 `new FieldRule(UserIsolationObject.class, "userId", userScopes)` 没有维度标记，忽略 `USER` 时仍生效。两种方式按需选用。接口本身不自动填充插入字段。
 
 已有实体没有实现隔离接口时，可直接配置它的持久属性。例如 `LegacyOrderEntity` 保存 tenantId 和 organizationId：
 
@@ -498,7 +517,7 @@ public DataIsolationQueryInterceptor dataIsolationQueryInterceptor(
 }
 ```
 
-应用将所需的字段策略、自定义策略分别声明为 Bean，拦截器只使用传入的完整集合。内置接口识别既可由显式 `FieldRule.forDimension` 启用，也可由 `withDefaults` 一次选择四个维度。原无参构造调用须迁移到这些显式入口；同一维度不要重复配置多份字段策略，否则条件会叠加。
+应用将所需的字段策略、自定义策略分别声明为 Bean，拦截器只使用传入的完整集合。内置接口识别既可由显式 `FieldRule.forDimension` 启用，也可由 `withDefaults` 一次选择四个默认维度。原无参构造调用须迁移到这些显式入口；同一维度不要重复配置多份字段策略，否则条件会叠加。
 
 策略通常是共享单例，配置应不可变、实现应线程安全；请求范围只在 resolve/resolveRelation 阶段获取，不保存在全局变量中。SQL 解析、参数重排和缓存键处理由插件负责，策略无需修改 BoundSql 或替换 Executor。
 

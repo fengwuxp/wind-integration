@@ -29,6 +29,7 @@
         <module>wind-metrics</module>
         <module>wind-im</module>
         <module>wind-workflow</module>
+        <module>wind-sanitizer</module>
     </modules>
 
     <properties>
@@ -169,6 +170,11 @@
             <dependency>
                 <groupId>com.wind.integration</groupId>
                 <artifactId>wind-workflow</artifactId>
+                <version>${revision}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.wind.integration</groupId>
+                <artifactId>wind-sanitizer</artifactId>
                 <version>${revision}</version>
             </dependency>
             <dependency>

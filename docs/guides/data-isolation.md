@@ -385,6 +385,10 @@ FieldDataIsolationStrategy grouped = FieldDataIsolationStrategy.grouped(List.of(
 - ConditionGroup.trustedConditions 接收可信 `Function<QueryContext, Condition>`，可以提供[用关系表约束读取](#用关系表约束读取)支持的完整关系叶。关系条件需使用真实外内关联，context 与选择条件若要求同一关系行，必须在一个 EXISTS 内共同表达；回调自行按已知关系字段绑定参数，不通过字段反射猜关系结构。
 - `resolveRelation` 只执行 baseRules，不调用分组 Supplier，也不递归套用根资源分组。内表的租户/工作空间等基础边界仍执行；分组不代替基础边界登记。
 
+`FieldDataIsolationStrategy.compileGroup(context, properties, group)` 将一条完整分组编译为 AND 条件，空组为真。`compileGroups(context, properties, groups)` 按顺序编译所有分组并取 OR，空列表为假。有恒真分支时仍校验其余分组。两者都使用当前查询别名、属性白名单和字段类型转换，关系结构及占位符由拦截器继续校验。
+
+按主键核对一批目标时，先编译目标 ID 条件和完整授权分组，再用 `targets.and(granted)` 取交。授权分支再多，主键条件也约束整个并集。编译方法只返回参数化条件，不执行查询，不包含租户等独立基础隔离。
+
 
 ### 临时忽略查询维度
 

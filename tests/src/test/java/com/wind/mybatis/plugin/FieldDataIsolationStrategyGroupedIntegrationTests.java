@@ -336,6 +336,25 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
         }
     }
 
+    /** 目标 ID 必须与整个授权并集取交，不能跨分组拼接工作空间和归属人，租户边界始终生效。 */
+    @Test
+    void testTargetIdsIntersectCompleteGroupsWithinTenant() {
+        groups = List.of(ConditionGroup.unrestricted());
+        ConditionGroup targets = group(values("id", 1L, 2L, 3L, 5L));
+        List<ConditionGroup> granted = List.of(
+                group(values("workspaceId", "100"), values("owner", "bob")),
+                group(values("workspaceId", "200"), values("owner", "alice")));
+        QueryWrapper query = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create(), Record.class, context ->
+                FieldDataIsolationStrategy.compileGroup(context, Set.of("id"), targets)
+                        .and(FieldDataIsolationStrategy.compileGroups(context, PROPERTIES, granted)));
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            assertEquals(List.of(2L), mapper.selectListByQuery(query).stream().map(Record::getId).toList());
+            assertEquals(1L, mapper.selectCountByQuery(query.clone()));
+            assertEquals(List.of(2L, 2L), mapper.unionWithCondition(query.clone()));
+        }
+    }
+
     @Test
     void testQueryConditionNarrowsExistingReadGroupsAndDoesNotLeakToAnotherQuery() {
         groups = List.of(group(values("owner", "alice")));

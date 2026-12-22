@@ -211,13 +211,25 @@ public final class FieldDataIsolationStrategy implements DataIsolationStrategy {
             if (supplied == null) {
                 throw new IllegalStateException("Missing isolation groups: " + registration.entityType().getName());
             }
-            List<Condition> branches = new ArrayList<>();
-            for (ConditionGroup group : List.copyOf(supplied)) {
-                branches.add(compileGroup(context, registration.properties(), group));
-            }
-            result.add(combine(branches, " OR ", "1 = 0"));
+            result.add(compileGroups(context, registration.properties(), supplied));
         }
         return List.copyOf(result);
+    }
+
+    /**
+     * 按传入顺序编译完整分组并取并集。空列表为假，遇到恒真分组仍校验其余分组。
+     *
+     * @param context 当前实体及实际查询别名
+     * @param properties 允许使用的实体属性
+     * @param groups 完整的 AND 分组列表
+     * @return 参数化的 OR 条件，不包括独立基础隔离
+     */
+    public static Condition compileGroups(QueryContext context, Set<String> properties, List<ConditionGroup> groups) {
+        List<Condition> branches = new ArrayList<>(groups.size());
+        for (ConditionGroup group : List.copyOf(groups)) {
+            branches.add(compileGroup(context, properties, group));
+        }
+        return combine(branches, " OR ", "1 = 0");
     }
 
     /**

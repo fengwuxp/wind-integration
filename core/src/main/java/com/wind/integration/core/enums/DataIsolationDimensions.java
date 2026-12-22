@@ -11,6 +11,7 @@ import org.jspecify.annotations.NullMarked;
 import static com.wind.common.WindConstants.ISOLATION_ENV_ATTRIBUTE_NAME;
 import static com.wind.common.WindConstants.ISOLATION_TENANT_ID_ATTRIBUTE_NAME;
 import static com.wind.common.WindConstants.ISOLATION_TEST_DATA_CLASSIFICATION_ATTRIBUTE_NAME;
+import static com.wind.common.WindConstants.ISOLATION_USER_ID_ATTRIBUTE_NAME;
 import static com.wind.common.WindConstants.ISOLATION_WORKSPACE_ID_ATTRIBUTE_NAME;
 
 /**
@@ -34,7 +35,7 @@ public enum DataIsolationDimensions {
     /**
      * 数据所属用户，由业务显式绑定，独立于当前登录账号和操作人。
      */
-    USER(UserIsolationObject.class, "ISOLATION_USER_ID");
+    USER(UserIsolationObject.class, ISOLATION_USER_ID_ATTRIBUTE_NAME);
 
     private final Class<?> isolationType;
 

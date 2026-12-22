@@ -3,6 +3,7 @@ package com.wind.integration.core.enums;
 import com.wind.integration.core.model.EnvIsolationObject;
 import com.wind.integration.core.model.TenantIsolationObject;
 import com.wind.integration.core.model.TestDataIsolationObject;
+import com.wind.integration.core.model.UserIsolationObject;
 import com.wind.integration.core.model.WorkspaceIsolationObject;
 import lombok.Getter;
 import org.jspecify.annotations.NullMarked;
@@ -28,7 +29,12 @@ public enum DataIsolationDimensions {
 
     ENVIRONMENT(EnvIsolationObject.class, ISOLATION_ENV_ATTRIBUTE_NAME),
 
-    TEST_DATA(TestDataIsolationObject.class, ISOLATION_TEST_DATA_CLASSIFICATION_ATTRIBUTE_NAME);
+    TEST_DATA(TestDataIsolationObject.class, ISOLATION_TEST_DATA_CLASSIFICATION_ATTRIBUTE_NAME),
+
+    /**
+     * 数据所属用户，由业务显式绑定，独立于当前登录账号和操作人。
+     */
+    USER(UserIsolationObject.class, "ISOLATION_USER_ID");
 
     private final Class<?> isolationType;
 

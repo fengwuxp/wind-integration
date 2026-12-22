@@ -21,6 +21,7 @@ import static com.wind.common.WindConstants.SPRING_PROFILES_ACTIVE;
 import static com.wind.integration.core.enums.DataIsolationDimensions.ENVIRONMENT;
 import static com.wind.integration.core.enums.DataIsolationDimensions.TENANT;
 import static com.wind.integration.core.enums.DataIsolationDimensions.TEST_DATA;
+import static com.wind.integration.core.enums.DataIsolationDimensions.USER;
 import static com.wind.integration.core.enums.DataIsolationDimensions.WORKSPACE;
 import static org.mockito.Mockito.mockStatic;
 
@@ -81,11 +82,13 @@ class DataIsolationContextHolderTests {
         WindTracer.TRACER.run(() -> {
             WindTraceContext request = WindTracer.TRACER.requireContext();
             WindTracer.TRACER.putVariable("requestMarker", "outer");
-            DataIsolationContextHolder.runWith(Map.of(TENANT, 10L, WORKSPACE, "ws-a", TEST_DATA, true), () -> {
+            var originalVariables = Map.copyOf(request.getContextVariables());
+            DataIsolationContextHolder.runWith(Map.of(TENANT, 10L, WORKSPACE, "ws-a", TEST_DATA, true, USER, 7L), () -> {
                 assertChildTrace(request);
                 WindTraceContext outer = WindTracer.TRACER.requireContext();
                 DataIsolationContextHolder.runWithWorkspace("ws-b", () -> {
                     assertChildTrace(outer);
+                    Assertions.assertEquals(7L, DataIsolationContextHolder.<Long>getDataIsolationDimensionId(USER));
                     Assertions.assertEquals(10L, DataIsolationContextHolder.<Long>requireTenantId());
                     Assertions.assertEquals("ws-b", DataIsolationContextHolder.<String>requireWorkspaceId());
                     Assertions.assertEquals("sit", DataIsolationContextHolder.requireEnv());
@@ -98,7 +101,8 @@ class DataIsolationContextHolderTests {
             });
             Assertions.assertSame(request, WindTracer.TRACER.requireContext());
             Assertions.assertNull(DataIsolationContextHolder.getTenantId());
-            Assertions.assertEquals(Map.of("requestMarker", "outer"), request.getContextVariables());
+            Assertions.assertNull(DataIsolationContextHolder.getDataIsolationDimensionId(USER));
+            Assertions.assertEquals(originalVariables, request.getContextVariables());
         });
         Assertions.assertFalse(WindTracer.TRACER.currentContext().isPresent());
     }

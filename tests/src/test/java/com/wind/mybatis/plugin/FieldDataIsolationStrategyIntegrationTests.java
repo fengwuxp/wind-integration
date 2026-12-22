@@ -41,6 +41,7 @@ import java.util.function.Function;
 
 import static com.wind.integration.core.enums.DataIsolationDimensions.TENANT;
 import static com.wind.integration.core.enums.DataIsolationDimensions.TEST_DATA;
+import static com.wind.integration.core.enums.DataIsolationDimensions.USER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -116,6 +117,33 @@ class FieldDataIsolationStrategyIntegrationTests {
                 assertNull(mapper.selectOneById(4L));
                 DataIsolationQueryIgnoreHolder.runIgnoring(() -> assertEquals(List.of(1L, 3L), scopedIds(mapper)), TENANT);
                 assertEquals(List.of(1L), scopedIds(mapper));
+            }
+        });
+    }
+
+    /**
+     * 用户范围只在显式登记后生效。切换或临时忽略用户时，租户约束始终保留。
+     */
+    @Test
+    void testUserDimensionRespectsTenantAndRestoresOuterUser() {
+        FieldRule user = FieldRule.forDimension(USER, "userId",
+                () -> DataIsolationScope.of(DataIsolationContextHolder.getDataIsolationDimensionId(USER)));
+        var fields = FieldDataIsolationStrategy.withDefaults(List.of(user));
+        SqlSessionFactory factory = factory(new DataIsolationQueryInterceptor(List.of(fields)), ScopedMapper.class);
+        DataIsolationContextHolder.runWithTenant(10L, () -> {
+            try (SqlSession session = factory.openSession()) {
+                ScopedMapper mapper = session.getMapper(ScopedMapper.class);
+                assertTrue(scopedIds(mapper).isEmpty());
+                DataIsolationContextHolder.runWith(Map.of(USER, 7L), () -> {
+                    assertEquals(List.of(1L), scopedIds(mapper));
+                    DataIsolationContextHolder.runWith(Map.of(USER, 8L),
+                            () -> assertEquals(List.of(2L), scopedIds(mapper)));
+                    assertEquals(List.of(1L), scopedIds(mapper));
+                    DataIsolationQueryIgnoreHolder.runIgnoring(
+                            () -> assertEquals(List.of(1L, 2L, 4L), scopedIds(mapper)), USER);
+                    assertEquals(List.of(1L), scopedIds(mapper));
+                });
+                assertTrue(scopedIds(mapper).isEmpty());
             }
         });
     }

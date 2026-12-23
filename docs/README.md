@@ -22,19 +22,21 @@ Wind Integration 为后端应用提供共享业务模型、计算组件，以及
 | 用金额及币种表示值，查各共享模块的运行条件 | [共享业务模型与计算](reference/modules.md#共享业务模型与计算) |
 | 定义指标、映射业务字段、查询并计算结果 | [指标指南](guides/metrics.md) |
 | 按业务条件计算审批参与路径 | [流程设计与接入](guides/workflow.md) |
+| 读写 Excel、批量导入导出或生成多 Sheet 文档 | [读取、导入与导出 Excel](guides/excel.md) |
+| 接入 Socket.IO 聊天会话、消息与跨节点路由 | [接入即时消息会话](guides/instant-messaging.md) |
 | 统一存储、密钥或消息调用，接入已有 SDK | [公共接口](guides/common-apis.md) |
 | 已选择阿里云 OSS、KMS 或 DirectMail | [统一认证与产品选择](guides/alibabacloud/index.md) |
 | 向钉钉群发送机器人通知 | [钉钉群机器人](guides/alibabacloud/dingtalk.md) |
 | 使用业务锁、事务回调、模板消息或共享序号 | [基础设施组件](guides/infrastructure.md) |
-| 在数据库查询中应用可信访问范围 | [MyBatis-Flex 扩展](guides/mybatis-flex.md) · [数据隔离](guides/data-isolation.md) |
+| 给查询加行级约束，或在插入时填充归属字段 | [MyBatis-Flex 扩展](guides/mybatis-flex.md) · [数据隔离](guides/data-isolation.md) · [插入监听器](guides/mybatis-flex.md#insert-listeners) · [验证与排障](reference/data-isolation-diagnostics.md) |
 | 查 Maven 坐标或从源码构建验证 | [模块参考](reference/modules.md) · [开发与验证](contributing.md) |
 
 ## 三个项目如何组合
 
 | 项目 | 负责的内容 | 开发者入口 |
 | --- | --- | --- |
-| Middleware | 服务启动与 HTTP 通用处理、配置加载、Trace、i18n、日志、通用类型及 Nacos、Sentinel、RocketMQ、ElasticJob 适配 | 仓库内 `docs/README.md`，跨项目分工见 `docs/reference/wind-projects.md` |
-| Security | 用户认证、JWT、验证码、MFA、权限和访问控制契约 | 仓库内 `docs/README.md` |
+| Middleware | 服务启动与 HTTP 通用处理、配置加载、Trace、i18n、日志、通用类型及 Nacos、Sentinel、RocketMQ、ElasticJob 适配 | [Middleware Wiki](https://github.com/fengwuxp/wind-middleware/blob/main/docs/README.md) · [项目分工](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md) |
+| Security | 用户认证、JWT、验证码、MFA、权限和访问控制契约 | [Security Wiki](https://github.com/fengwuxp/wind-security/blob/main/docs/README.md) |
 | Integration | 外部系统接入、基础设施、数据隔离，以及指标、流程、金额、Office 和 IM 等共享应用能力 | 本 Wiki |
 
 三个项目的源码与文档入口分别位于对应仓库。[Wind Middleware](https://github.com/fengwuxp/wind-middleware) · [Wind Security](https://github.com/fengwuxp/wind-security) · [Wind Integration](https://github.com/fengwuxp/wind-integration)
@@ -43,7 +45,7 @@ Integration 根 POM 继承 Middleware 的构建与依赖约定，并导入 Secur
 
 ### 配置中心和托管凭据
 
-Middleware 负责读取配置及执行 `@{CRE('orders-db', 'password')}` 表达式，`WindCredentialsProvider` 接口也归 Middleware。Integration 的 `DefaultKmsCredentialsProvider` 通过 KMS 实现读取托管凭据。配置中心的 Group、Data ID 和共享规则查 Middleware 的 `docs/guides/nacos-config.md`，KMS 的访问身份、默认 SPI 和端点查本项目指南。用于获取 KMS 凭据的初始身份应由运行环境独立提供，避免用尚未取得的凭据初始化同一个 KMS 客户端。[KMS 接入](guides/alibabacloud/kms.md#使用-kms-加解密和读取托管凭据)
+Middleware 负责读取配置及执行 `@{CRE('orders-db', 'password')}` 表达式，`WindCredentialsProvider` 接口也归 Middleware。Integration 的 `DefaultKmsCredentialsProvider` 通过 KMS 实现读取托管凭据。配置中心的 Group、Data ID 和共享规则查 Middleware 的[配置加载指南](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/nacos-config.md)，KMS 的访问身份、默认 SPI 和端点查本项目指南。用于获取 KMS 凭据的初始身份应由运行环境独立提供，避免用尚未取得的凭据初始化同一个 KMS 客户端。[KMS 接入](guides/alibabacloud/kms.md#使用-kms-加解密和读取托管凭据)
 
 ### 验证码和消息投递
 
@@ -51,18 +53,12 @@ Security 决定验证码的生成、存储、有效期、验证次数和校验�
 
 ### 权限判断和 SQL 隔离
 
-Security 和业务域确定可信主体及其允许访问的资源范围。Integration 的上下文和 MyBatis 扩展把这个范围应用到查询条件与字段填充。应用需在请求或任务入口建立范围，在退出时恢复上下文，并验证其 SQL、Mapper 和缓存路径都进入预期约束。[数据隔离接入](guides/data-isolation.md#最小接入)
+Security 协助应用确认主体和功能权限，宿主的 IAM 与业务域确定本次可读范围。Integration 的[查询插件](guides/data-isolation.md#最小接入)将可读范围加入 SELECT 条件。应用另行校验写入权限和目标归属，[插入监听器](guides/mybatis-flex.md#insert-listeners)按当前归属填充实体。例如用户可读 A、B 两个工作空间，在 A 创建记录时仍按 A 填充。
 
-## 语雀主题与当前文档
+应用在请求或任务入口绑定可信上下文，退出时恢复，并在实际 Mapper、SQL 和缓存路径[核对隔离结果](reference/data-isolation-diagnostics.md#接入时验证什么)。
 
-语雀知识库按整个 Wind 技术栈组织内容。本 Wiki 按当前 POM 与实现整理接入方式。早期文中的仓库名、坐标及示例类型需要结合对应版本核对。
+## 服务开发与版本选择
 
-| 资料 | 当前维护位置 |
-| --- | --- |
-| [框架介绍](https://www.yuque.com/suiyuerufeng-akjad/wind/uo9kf5s1277vi3cg)、[Features](https://www.yuque.com/suiyuerufeng-akjad/wind/frg18n25vz07swqu) | 三项目分工见本页，Integration 构件见模块参考 |
-| [Quick Start](https://www.yuque.com/suiyuerufeng-akjad/wind/wua5a6g571qpmk9m) | 应用生成和启动由 Middleware 维护，已有应用接入 Integration 见本 Wiki |
-| [配置中心](https://www.yuque.com/suiyuerufeng-akjad/wind/lb2kacr9ch1l70td) | Middleware 的配置加载文档；KMS 提供者见本项目基础设施指南 |
-| [Wind-Tracer](https://www.yuque.com/suiyuerufeng-akjad/wind/mrzvfd5pz4e8fgd3) | Middleware 的 `docs/guides/request-tracing.md` |
-| [SpringBoot 国际化](https://www.yuque.com/suiyuerufeng-akjad/wind/vzoygfi6ehphzhvh) | Middleware 的 `docs/guides/i18n.md` |
+创建与启动服务见 Middleware 的[快速开始](https://github.com/fengwuxp/wind-middleware/blob/main/docs/getting-started/quickstart.md)；请求上下文和消息翻译分别见[请求追踪](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/request-tracing.md)与[国际化](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/i18n.md)。Integration 的能力接入继续按本 Wiki 的模块指南进行。
 
-语雀的 Quick Start 和配置中心旧例中出现过 `com.wind.configcenter`、`com.wind.configcenter.core` 两种 Nacos groupId。当前 Middleware 的入门文档使用 `com.wind.middleware`。依赖声明以所选源码版本的 POM 为准，Integration 的供应商配置也应使用本项目文档给出的当前前缀。
+旧项目若仍使用 `com.wind.configcenter` 或 `com.wind.configcenter.core` 作为 Nacos 构件的 groupId，升级本分支时应改用 `com.wind.middleware`，具体依赖见 Middleware 的[配置加载指南](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/nacos-config.md)。依赖声明以所选源码版本的 POM 为准，Integration 的供应商配置使用对应版本指南中的前缀。

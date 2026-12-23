@@ -1,6 +1,6 @@
 # 在已有应用中接入 Integration
 
-已有应用可以单独使用 Integration 的一个模块。先判断本次需要的是库内计算，还是访问外部系统，再选择依赖及装配方式。本文先说明通用步骤，最后给出选择阿里云 OSS 后的完整读取流程。新建服务与 HTTP 入口由 Wind Middleware 的[快速开始](https://github.com/fengwuxp/wind-middleware)说明，仓库内路径为 `docs/getting-started/quickstart.md`。
+已有应用可以单独使用 Integration 的一个模块。先判断本次需要的是库内计算，还是访问外部系统，再选择依赖及装配方式。本文先说明通用步骤，最后给出选择阿里云 OSS 后的完整读取流程。新建服务与 HTTP 入口见 Wind Middleware 的 [Quick Start](https://github.com/fengwuxp/wind-middleware/blob/main/docs/getting-started/quickstart.md)。
 
 ## 选择接入方式
 
@@ -80,7 +80,7 @@
 
 ### 配置访问身份和目标服务
 
-在 `application.properties` 中配置以下属性。示例变量由启动环境提供，所用身份需要有读取目标 Bucket 中对象元数据的权限。
+下面的 `application.properties` 示例适用于由 Starter 创建默认 `WindOssClient` 且 OSS 使用共享身份的应用。示例变量由启动环境提供，所用身份需要有读取目标 Bucket 中对象元数据的权限。
 
 ~~~properties
 wind.alibaba.credentials.type=access_key
@@ -90,9 +90,11 @@ wind.oss.alibaba.endpoint=${OSS_ENDPOINT}
 app.documents.bucket=${OSS_BUCKET}
 ~~~
 
-`app.documents.bucket` 是本示例的业务属性。Starter 检测到 OSS 适配器和 SDK、容器中缺少 `WindOssClient` 时创建默认客户端。该客户端采用共享身份，endpoint 归 OSS 产品配置。业务在每次调用时传入自己的 Bucket；配置 `wind.oss.default-bucket-name` 后也可注入绑定默认桶的 `BucketOperationsTemplate`。
+Starter 检测到 OSS 适配器和 SDK、容器中缺少 `WindOssClient` 时创建默认客户端。要从产品独立身份切回共享身份，请从所有生效配置来源移除 `wind.oss.alibaba.*` 下的认证字段，只保留产品端点 `endpoint`，再重新装配客户端。空白认证字段、凭据超时或显式的 `disable-imdsv1=false` 都会让 Starter 选择产品身份，缺失字段不会从共享身份补齐。
 
-已完成 ACK RRSA、ServiceAccount Token 挂载和 RAM 信任配置时，可将全局三项静态身份替换为 `wind.alibaba.credentials.type=oidc_role_arn`，其余 OSS 配置保留。角色信任和 Token 投影由部署环境提供，相关字段和运行条件见凭据指南。[凭据配置](../guides/alibabacloud/index.md)
+`app.documents.bucket` 是本示例的业务属性。业务在每次调用时传入自己的 Bucket。配置 `wind.oss.default-bucket-name` 后也可注入绑定默认桶的 `BucketOperationsTemplate`。
+
+已完成 ACK RRSA、ServiceAccount Token 挂载和 RAM 信任配置时，可将示例中的三项全局静态凭据配置替换为 `wind.alibaba.credentials.type=oidc_role_arn`，保留 OSS 端点和 Bucket。切换全局身份也会影响其他共用该身份的产品。相关字段和运行条件见[凭据配置](../guides/alibabacloud/index.md)。
 
 ### 发起第一次只读调用
 
@@ -122,6 +124,8 @@ public class DocumentStorage {
 ~~~
 
 用目标环境中已知存在的测试对象键调用 `describe`，核对返回的元数据是否对应这个对象。抛异常时依次核对对象键、Bucket、凭据来源、endpoint、资源权限和服务端请求 ID。构造客户端成功证明本地装配完成，第一次请求才能验证实际服务访问。业务接口还应检查当前调用者有权读取这个对象。
+
+切换到共享身份时，如果新旧账号都有读取权限，仅靠一次 `describe` 成功无法分辨所用身份。按[自动装配条件](../guides/alibabacloud/index.md#自动配置如何退让)核对实际注入的客户端，确认 `windAlibabaCloudOssProperties` 的 `hasCredentials()` 为 `false`，并检查选用的共享凭据 Bean。排查时不要输出凭据内容。
 
 需要上传下载时，沿用同一客户端。下载返回的流由每次调用关闭，长生命周期客户端由容器在退出时关闭。普通 Java 应用自行创建并释放客户端，见云产品指南。[上传下载及资源管理](../guides/alibabacloud/oss.md#读写对象存储)
 

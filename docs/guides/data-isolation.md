@@ -13,15 +13,17 @@
 
 | 需求 | 使用方式 |
 | --- | --- |
-| 按当前租户、工作空间、环境或测试标记读取 | [最小接入](#最小接入)：配置维度规则、实体与 Mapper，再绑定上下文 |
-| 实体未实现隔离接口，或改用其他持久化属性 | [配置字段与允许范围](#配置字段与允许范围)：按 Java 属性声明规则 |
-| 读取多个获准的租户、工作空间或其他字段值 | [范围配置](#配置字段与允许范围)：提供本次允许集合；[上下文](#上下文的生命周期)仍保存当前归属 |
-| 临时忽略某些内置查询维度 | [临时忽略查询维度](#临时忽略查询维度)：在已授权操作的作用域内使用 |
-| 完整字段组取 OR，或包含可信关系条件 | [完整字段分组](#完整字段分组)保留配对；[关系表约束](#用关系表约束读取)处理关联条件 |
+| 按当前租户、工作空间、环境或测试标记读取 | 从[最小接入](#最小接入)开始，配置维度规则、实体与 Mapper，再绑定上下文 |
+| 实体未实现隔离接口，或改用其他持久化属性 | 按 Java 属性[配置字段与允许范围](#配置字段与允许范围) |
+| 读取多个获准的租户、工作空间或其他字段值 | [字段规则](#配置字段与允许范围)提供允许集合，[上下文](#上下文的生命周期)保存当前归属 |
+| 已授权操作临时放宽部分读取约束 | 在限定作用域内[忽略指定查询维度](#临时忽略查询维度) |
+| 保留授权配对，区分空列表与单个空组 | 确认[完整字段分组](#完整字段分组)的组合规则，需要关联条件时使用[关系表约束](#用关系表约束读取) |
 | 将业务数据权限统一应用到 Mapper 查询 | 由权限策略消费已校验范围，与基础隔离共同执行，见[数据权限查询隔离](#数据权限查询隔离) |
+| 只为当前查询追加已校验范围 | [本次查询附加条件](#为本次查询附加条件)，与原业务筛选和全部隔离策略取交 |
 | 插入时填充租户、环境、工作空间、测试标记 | 单独注册[插入监听器](mybatis-flex.md#insert-listeners) |
+| 排查意外空结果、读到正式数据或查询被拒绝 | 核对[上下文](#上下文的生命周期)和[常见问题](../reference/data-isolation-diagnostics.md#常见问题)，再对照[诊断日志](../reference/data-isolation-diagnostics.md#诊断日志) |
 
-保护范围以实际工厂、已登记实体和适用策略为准。统一承担读取隔离时，应使用下文的严格模式及启动校验，让未知表、未分类实体明确报错。普通构造保留原有未受管查询直通行为；SQL 支持范围见[查询覆盖范围与失败行为](#查询覆盖范围与失败行为)。
+保护范围以实际工厂、已登记实体和适用策略为准。统一承担读取隔离时，应使用下文的严格模式及启动校验，让未知表、未分类实体明确报错。未附加本次查询条件时，普通构造保留原有未受管查询直通行为；SQL 支持范围见[查询覆盖范围与失败行为](#查询覆盖范围与失败行为)。
 
 ### 最小接入
 
@@ -104,11 +106,11 @@ public class DataIsolationConfiguration {
 
 `FieldRule.forDimension` 将维度映射到对应接口，例如 WORKSPACE 对应 `WorkspaceIsolationObject`。插件从实际工厂的 BaseMapper 取得实体元数据，字段策略使用规则类型的 `isAssignableFrom` 匹配实体，支持直接实现、父类继承和 Settable 子接口。匹配后，再把规则中的 Java 持久化属性解析为物理列；每次查询才读取范围并生成条件。
 
-例如只配置工作空间规则，即使实体同时实现租户和工作空间接口，也只追加工作空间条件。接口匹配不依赖当前用户或上下文值，未命中的规则不会调用范围供应者。普通模式下未匹配策略的实体不追加隔离条件，但仍受[查询覆盖范围与失败行为](#查询覆盖范围与失败行为)的全局 SQL 检查约束；严格模式下需明确分类。
+例如只配置工作空间规则，即使实体同时实现租户和工作空间接口，也只追加工作空间条件。接口匹配不依赖当前用户或上下文值，未命中的规则不会调用范围供应者。普通模式下未匹配策略的实体不追加常驻策略条件，但通过 addCondition 附加的本次查询条件仍会执行，也仍受[查询覆盖范围与失败行为](#查询覆盖范围与失败行为)的全局 SQL 检查约束；严格模式下需明确分类。
 
 **在可信入口绑定上下文**
 
-租户与工作空间来自服务端确认的业务上下文。环境由 ServiceInfoUtils 读取应用 profile，入口应确认其已配置。
+租户与工作空间来自服务端确认的业务上下文。环境取 `spring.profiles.active` 的完整值。示例先调用 `requireEnv()`，环境缺失或空白时会在查询前报错。需要隔离测试请求时，入口应明确绑定 `TEST_DATA`，避免缺省值选中正式数据。
 
 ```java
 import com.wind.integration.core.context.DataIsolationContextHolder;
@@ -200,7 +202,7 @@ public SmartInitializingSingleton validateDataIsolation(
 
 ### 上下文的生命周期
 
-`DataIsolationContextHolder` 保存当前归属，`DataIsolationScope` 表达某条字段规则允许读取的值。两者可以不同，例如请求归属工作空间 A，但获准读取 A、B；插入仍使用当前归属 A。
+`DataIsolationContextHolder` 保存当前归属，`DataIsolationScope` 表达某条字段规则允许读取的值。例如请求归属工作空间 A，获准读取 A、B。应用校验写入权限后，已注册的工作空间插入监听器仍按 A 填充适用实体。
 
 | API | 用途 |
 | --- | --- |
@@ -208,12 +210,14 @@ public SmartInitializingSingleton validateDataIsolation(
 | `runWithTenant` / `callWithTenantId` | 只覆盖租户 |
 | `runWithWorkspace` / `callWithWorkspace` | 只覆盖工作空间 |
 | `getTenantId` / `getWorkspaceId` | 读取请求归属，缺失时返回 null |
-| `getEnv` | 从应用 profile 读取环境，不使用 trace 中的 ENVIRONMENT 值 |
+| `getEnv` | 读取 `spring.profiles.active` 的完整属性值，不拆分多个 profile，也不使用 trace 中的 ENVIRONMENT 值 |
 | `requireTenantId` / `requireWorkspaceId` | 缺失时抛异常 |
 | `requireEnv` | 缺失、空字符串或仅空白时抛异常 |
 | `isTestData` | 缺失时返回 false，非 Boolean 值拒绝 |
 
-租户、工作空间和测试标记的嵌套绑定只覆盖传入维度，其余继承外层；正常或异常退出均恢复外层值。环境值保持由应用 profile 决定。已有 trace 时在子 span 中执行，没有 trace 时建立 root。Map 的键和值应非 null，省略维度表示继承，不能用于清空外层身份。
+嵌套绑定租户、工作空间和测试标记时，仅覆盖传入的维度，省略的维度继承外层。例如外层绑定 `TEST_DATA=true`，内层只切换工作空间，仍查询测试数据。仅当内外层均无测试标记时才默认取 `false`。正常或异常退出均恢复外层值。环境始终由应用 profile 决定。
+
+已有 trace 时在子 span 中执行，没有 trace 时建立 root。Map 的键和值应非 null，省略维度不能清空外层身份。
 
 租户参数虽然声明为 `Serializable`，当前为兼容 `TenantContextHolder` 仍要求 `Long`；工作空间可以使用 String 等可序列化类型。`getTenantId()` 优先读取 trace，缺失时回退旧租户 Holder。新回调会恢复进入前的旧租户值，直接调用旧 `setTenantId` 的代码仍需负责清理。
 
@@ -229,7 +233,7 @@ executor.execute(ContextPropagationTaskDecorator.of().decorate(() -> {
 }));
 ```
 
-装饰器传递捕获时的 trace 和归属值，任务结束后恢复执行线程原上下文。查询忽略状态绑定在独立的 ScopedValue 作用域中，仅对创建该作用域的线程生效，不随 trace 传播；异步任务需要放宽范围时，由任务入口重新确认并显式使用忽略 API。
+装饰器关联装饰时捕获的父 trace，执行任务时创建子上下文并继承父上下文变量，任务结束后恢复执行线程原上下文。它不保证在装饰时冻结归属值；需要固定任务归属时，由任务入口显式绑定已确认的值。查询忽略状态绑定在独立的 ScopedValue 作用域中，仅对创建该作用域的线程生效，不随 trace 传播；异步任务需要放宽范围时，由任务入口重新确认并显式使用忽略 API。
 
 业务权限快照不属于这两个 Holder 的自动传播内容。延迟任务应在实际执行时重新确认主体与范围；传递了租户、工作空间不表示原授权一直有效。
 
@@ -347,7 +351,9 @@ FieldDataIsolationStrategy fields = FieldDataIsolationStrategy.withDefaults(List
 | `DataIsolationScope.unrestrictedScope()` | 本条规则不追加条件，其他规则继续执行 |
 | Supplier 返回 null 或抛异常 | 拒绝查询 |
 
-默认上下文缺失经 `of(null)` 转为空范围；Supplier 返回 null 则表示必要的范围结果缺失，两种情况不同。范围集合不可修改、不允许 null 元素，元素本身不做深拷贝。新增参数按值的 Java 类型选择 TypeHandler，不自动复用实体字段的专属加密处理器。
+默认规则取得的租户、工作空间或环境值为 null 时，`of(null)` 产生有效空范围。`TEST_DATA` 未绑定且没有继承值时取 `false`，会匹配正式数据。自定义 Supplier 直接返回 null 时缺少必要的范围结果，查询会被拒绝。
+
+范围集合不可修改、不允许 null 元素，元素本身不做深拷贝。新增参数按值的 Java 类型选择 TypeHandler，不自动复用实体字段的专属加密处理器。
 
 Supplier 在每次查询中调用，应读取请求内已准备好的结果；不要在单例初始化时固定某个用户的范围，也不要在 Supplier 中再查权限库或递归调用受管 Mapper。IN 集合不自动分批，没有内置数量上限，接入方需按数据库限制和数据规模控制。
 
@@ -394,19 +400,33 @@ FieldDataIsolationStrategy grouped = FieldDataIsolationStrategy.grouped(List.of(
                         FieldCondition.ofValues("workspaceId", List.of("200"))), List.of())))));
 ```
 
-沿用前面的 `OrderEntity`，工作空间值使用字符串，物理列为 `organization_id`。该示例生成 `(tenant_id = ? AND organization_id = ?) OR (tenant_id = ? AND organization_id = ?)`，参数依次为 `10L`、`"100"`、`20L`、`"200"`；运行中的 Supplier 应读取调用方已准备的完整快照。基础硬边界可放在 baseRules，也可沿原 `withDefaults(...)` 策略独立装配，二者始终 AND。分组不响应内置维度 ignore。
+沿用前面的 `OrderEntity`，工作空间值使用字符串，物理列为 `organization_id`。该示例生成 `(tenant_id = ? AND organization_id = ?) OR (tenant_id = ? AND organization_id = ?)`，参数依次为 `10L`、`"100"`、`20L`、`"200"`。示例的第一个 `List.of()` 表示没有配置 `baseRules`。下面的空列表指已登记实体的 `groups` 供应者返回值。
+
+| 供应者返回值 | 分组结果 | 对查询的影响 |
+| --- | --- | --- |
+| `List.of()`，没有任何组 | `FALSE` | 没有允许的分支，受管实体的明细查询返回零行 |
+| `List.of(ConditionGroup.unrestricted())`，包含一个空组 | `TRUE` | 组内没有约束。组间取 OR，其他合法分支无法再缩小范围 |
+| 包含多个非空组 | 组内 AND，组间 OR | 满足任意一个完整分支即可通过分组条件 |
+| 来源异常、null、未知字段或可信回调返回 null | 拒绝查询 | 即使其他分支恒真或恒假也必须拒绝 |
+
+空列表会在该实体的查询中追加 `1 = 0`。聚合仍按原 SQL 计算。例如，无分组的单表查询 `SELECT COUNT(*) FROM t_order` 返回一行，值为 `0`。改查 `SUM(id)` 时返回一行，值为 `NULL`。按 `tenant_id` 分组计数时，没有分组结果，返回零行。
+
+运行时供应者应读取已准备好的完整范围。分组结果始终与原业务条件、`baseRules` 和其他适用策略取交。基础边界也可用独立的 `withDefaults(...)` 策略配置。分组不响应内置维度忽略。
 
 - EntityRules 精确匹配实体，同一实体不得重复登记；properties 是静态根属性白名单，启动检查不调用 groups。不同实体映射同一张表且采用精确实体分组时拒绝，不能选择某个实体的范围代替另一个。
 - 每个 SQL 叶只读取一次完整 groups，UNION 各叶仍使用各自 QueryContext；不缓存请求分组或生成后的别名条件。组内字段可重复，同属性的两条条件仍是 AND，不覆盖或并值。
-- groups 为空列表时生成 FALSE；`ConditionGroup.unrestricted()` 显式产生恒真分支，基础规则继续生效。null、来源异常、未知字段或 null 可信条件都拒绝，不能被其他恒真/恒假分支掩盖。
-- `FieldCondition.ofValues(property, values)`：空值集合为 FALSE，单值为等式，多值为 IN；值不能含 null。`isNotNull(property)` 只表达字段非空，接入方须确认这足以证明所需归属或关联存在。
+- `FieldCondition.ofValues(property, values)` 的值集合为空时，该字段条件为 FALSE，单值为等式，多值为 IN。值不能含 null。`isNotNull(property)` 只表达字段非空，接入方须确认这足以证明所需归属或关联存在。
 - 新分组字段依据真实实体字段类型绑定：类型已匹配的值直接使用；字符串引用经 Spring 转换后必须能还原为同一文本。`"001"` 映射 Long 字段失败，映射 String 字段仍为 `"001"`；不匹配的非字符串值失败。原 FieldRule 参数行为保持不变。
 - ConditionGroup.trustedConditions 接收可信 `Function<QueryContext, Condition>`，可以提供[用关系表约束读取](#用关系表约束读取)支持的完整关系叶。关系条件需使用真实外内关联，context 与选择条件若要求同一关系行，必须在一个 EXISTS 内共同表达；回调自行按已知关系字段绑定参数，不通过字段反射猜关系结构。
 - `resolveRelation` 只执行 baseRules，不调用分组 Supplier，也不递归套用根资源分组。内表的租户/工作空间等基础边界仍执行；分组不代替基础边界登记。
 
+#### 复用完整分组条件
+
 `FieldDataIsolationStrategy.compileGroup(context, properties, group)` 将一条完整分组编译为 AND 条件，空组为真。`compileGroups(context, properties, groups)` 按顺序编译所有分组并取 OR，空列表为假。有恒真分支时仍校验其余分组。两者都使用当前查询别名、属性白名单和字段类型转换，关系结构及占位符由拦截器继续校验。
 
 按主键核对一批目标时，先编译目标 ID 条件和完整授权分组，再用 `targets.and(granted)` 取交。授权分支再多，主键条件也约束整个并集。编译方法只返回参数化条件，不执行查询，不包含租户等独立基础隔离。
+
+`Condition.and(other)`、`or(other)` 保留两侧完整分组与参数顺序。`not()` 表达“没有命中该条件”，生成 `(原条件) IS NOT TRUE`：原条件为 FALSE 或 SQL UNKNOWN 时均为真，原条件为 TRUE 时为假。因此字段为 NULL 且比较结果为 UNKNOWN 时，取补集后仍会保留该记录；这与普通 SQL NOT 不同。完整分组的编译、来源和结构校验不能因旁边有恒真或恒假条件而省略。
 
 
 ### 临时忽略查询维度
@@ -545,7 +565,7 @@ AND（同一资源、同一授权作用域内的有效权限分支并集）
 | 指定租户内的工单 | 将合法目标租户集合映射到 tenantId | 该 DATA 分支仍与独立目标租户边界取 AND |
 | 本人所在部门或指定部门的员工 | IAM 解析部门 ID 集合，权限策略生成当前任职 EXISTS；可与指定员工 ID 取 OR | 员工读取另有独立租户、当前团队约束，无 DATA 时也要执行 |
 | 部门仅当前节点或包含后代 | 请求准备阶段按当前树解析 NODE_ONLY/SUBTREE，保留根引用与层级定义 | 不包含兄弟节点，不保存后代快照；下次请求重新解析才能反映树变化 |
-| 无适用 DATA、多个角色贡献 DATA | 应用按资源和操作裁决，向 Wind 提供明确的读取分组 | 空分组返回零行；需要拒绝调用时由权限入口报错 |
+| 无适用 DATA、多个角色贡献 DATA | 应用按资源和操作裁决。需要拒绝调用时由权限入口报错 | [分组列表为空](#完整字段分组)时分组条件为假，包含一个空组时分组条件为真。基础边界始终生效 |
 
 这些是查询表达示例，不是产品允许配置的白名单。哪些资源、模式和维度组合合法，由权限产品及其解析入口决定；非法、退役或未知定义必须在那里拒绝，不能静默丢弃后变成无绑定。Wind 不需要为每种业务条件新增策略接口。
 
@@ -568,6 +588,39 @@ AND（同一资源、同一授权作用域内的有效权限分支并集）
 单条授权若排除了某些对象，应在该分支内表达，其他有效授权仍可命中。所有授权都必须遵守的限制应在分支外取交。禁止自审等动作限制由业务在办理时核验，不应从查询列表中直接删去申请人有权查看的记录。
 
 员工部门、工单处理人等关系，由数据所属模块登记真实字段、有效期和目标边界，并在权限准备阶段核对有效性。应用将范围供应者与策略接入实际 SqlSessionFactory 后，还需用自身的业务入口验证读取范围、写入授权和关系变化。
+
+例如，应用采用“当前任职”模型时，可将有效区间定义为 `beginTime <= CURRENT_TIMESTAMP` 且 `endTime IS NULL OR CURRENT_TIMESTAMP < endTime`，并与员工、任职关系和部门各自的租户／团队边界共同约束。部门根节点及是否包含后代在请求准备阶段解析；查询期间读取已准备的部门集合，避免在条件回调中访问部门树。这是应用的业务约定，只用于确实要求当前任职的查询，不是 Wind 自动附加的规则。
+
+#### 为本次查询附加条件
+
+已有完整分组需要进一步限定某一次查询时，可用 `DataIsolationQueryInterceptor.addCondition(wrapper, entityType, conditionFactory)`。它将可信回调附在最终 QueryWrapper 上，与原业务条件及全部隔离策略取 AND；重复调用继续累加，不替换已有读取范围。
+
+下面沿用 OrderEntity 和已登记的 orderMapper。allowedOrderIds 是权限入口已校验的 `List<Long>`，在执行期间保持不变；空列表表示本次没有允许的订单。orderMapper 必须属于安装了该拦截器的实际 SqlSessionFactory。
+
+```java
+import com.mybatisflex.core.query.QueryWrapper;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.ConditionGroup;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.FieldCondition;
+import com.wind.mybatis.plugin.DataIsolationQueryInterceptor;
+
+import java.util.List;
+import java.util.Set;
+
+ConditionGroup selected = new ConditionGroup(
+        List.of(FieldCondition.ofValues("id", allowedOrderIds)), List.of());
+QueryWrapper query = DataIsolationQueryInterceptor.addCondition(
+        QueryWrapper.create(), OrderEntity.class,
+        context -> FieldDataIsolationStrategy.compileGroup(context, Set.of("id"), selected));
+long visibleCount = orderMapper.selectCountByQuery(query);
+```
+
+该计数仍受全部基础边界和读取策略约束，只表示本次条件下可见的记录数，不是写授权结论。回调使用实际查询的 QueryContext 生成参数化条件，不执行 I/O，也不接收外部 SQL；QueryWrapper 携带的条件随该对象保留，不应跨请求复用可变授权闭包。
+
+- entityType 按精确实体匹配，条件应用于全部匹配的物理表叶查询，包括 UNION 中的每个匹配分支；不应用于关系内表。实体必须在当前工厂登记，且出现在实际叶查询中，否则拒绝。
+- 条件附在最终根查询对象上。Flex 计数产生的单一 FROM 派生包装会保留条件；单独附在 UNION 子分支或 WHERE 子查询上会拒绝。
+- 参数须为 QueryWrapper，或通过 `FlexConsts.QUERY` 保存查询对象，沿用 Flex BaseMapper 参数协议；自定义 Mapper 的其他参数名不属于此入口。
+- 普通模式下，已登记但没有匹配常驻策略的实体也会执行附加条件，不受“无需隔离 SQL”跳过缓存影响。严格模式仍要求实体匹配策略或明确声明为公共实体，附加条件不替代分类。
 
 ### 用关系表约束读取
 
@@ -610,7 +663,7 @@ static FieldDataIsolationStrategy orderVisibility(Supplier<Long> preparedUserIds
 
 使用 `NOT EXISTS` 前先确认必要的关系事实完整可查。若内表范围为空，子查询始终查不到行，取反后所有外层记录都满足这个条件。只有业务确认排除集合确实为空时才能这样处理。缺少必要身份、范围加载失败或无法核实关系时应抛错。供应者直接返回 `null` 会拒绝查询，`DataIsolationScope.of(null)` 却会产生空范围，不可用于表示上述失败。标量 `Condition.not()` 也会把 SQL 的 UNKNOWN 视为未命中。
 
-插件校验关系结构后，对每张内表的全部适用策略调用 resolveRelation，将返回条件 AND 到该 EXISTS 的 WHERE 中。原策略参数与内表参数最后按完整 SQL 的占位符顺序绑定。
+插件校验关系结构后，对每一层内表的全部适用策略调用 resolveRelation，将返回条件 AND 到对应 EXISTS 的 WHERE 中。原策略参数与内表参数最后按完整 SQL 的占位符顺序绑定。根可信条件可以包含下述受控两层关系，但 resolveRelation 返回的条件仍须为标量约束，不能再次生成子查询。
 
 | 内表策略 | 关联读取行为 |
 | --- | --- |
@@ -633,12 +686,12 @@ public List<Condition> resolveRelation(QueryContext context) {
 
 策略生成的关系条件限于：
 
-- 可信策略可用 `EXISTS (SELECT 1 ...)` 判断成员关系，用 `NOT EXISTS` 排除关系。两者均须处于布尔条件中，不能嵌入 CASE 或比较表达式。原业务 SQL 的限制见下节。
+- 最多两层 `EXISTS (SELECT 1 ...)`，允许 AND、OR、括号、NOT 及 `IS NOT TRUE` 布尔位置；第三层、CASE、比较表达式或函数中的关系子查询拒绝。
 - 内表须有已登记 BaseMapper、明确且不遮蔽外层的别名；列须带表限定并匹配登记元数据，不支持跨 schema。
-- 内层 WHERE 必须有独立成立的“外层列 = 内层列”条件。只在 OR 分支里出现的等式不算有效关联。
-- 子查询最多一个 JOIN/INNER JOIN，且有一个 ON 条件。不支持外连接、嵌套/标量子查询、UNION、CTE、分组、排序、分页或锁。
+- 每层 WHERE 必须有独立成立的“直接父层列 = 当前内表列”条件。只在 OR 分支里出现的等式不算有效关联；第二层仅关联根表而没有关联直接父层，也会拒绝。
+- 每层子查询最多一个 JOIN/INNER JOIN，且有一个 ON 条件。不支持外连接、标量子查询、UNION、CTE、分组、排序、分页或锁。
 
-插件核对的是 SQL 结构和已登记策略，不推断完整业务归属。表已登记、SQL 能执行，都不能代替关系提供者对租户、团队、有效期等必要条件的定义。
+这些能力仅适用于可信策略或 addCondition 生成的条件，原业务 SQL 的 EXISTS 仍遵循下节的独立限制。插件核对的是 SQL 结构和已登记策略，不推断完整业务归属。表已登记、SQL 能执行，都不能代替关系提供者对租户、团队、有效期等必要条件的定义。
 
 ### 查询覆盖范围与失败行为
 
@@ -654,7 +707,7 @@ public List<Condition> resolveRelation(QueryContext context) {
 | 原业务 SQL 中的有限 WHERE EXISTS | 按下文规则执行，关系边界由原 SQL 提供 |
 | 受管的顶层 JOIN、投影/排序等表达式子查询、CTE、INTERSECT/EXCEPT、LATERAL、SELECT INTO、PREWHERE/QUALIFY 或 LIMIT BY | 拒绝；忽略所有维度也不放宽语法限制 |
 | ResultMap 的嵌套 select、懒加载，包括 discriminator 分支 | 一律拒绝，入口表未受管也一样 |
-| 未登记表或所有策略均不匹配的表 | 普通模式保留直通；严格模式要求已登记且匹配策略，或明确声明为公共实体 |
+| 未登记表或所有策略均不匹配的表 | 未附加本次查询条件时，普通模式保留直通；严格模式要求已登记且匹配策略，或明确声明为公共实体 |
 | INSERT、UPDATE、DELETE | 插件直通，写控制另行执行 |
 
 原业务 SQL 的 EXISTS 只允许 SELECT 1，最多一个 JOIN/INNER JOIN。内表须在同一工厂登记且没有任何适用的 Wind 隔离策略，不支持 schema、重复别名、内部嵌套、分组、排序、分页或锁。带此类子查询时，外层 WHERE 中的 NOT 表达式也会被拒绝。业务负责相关条件及内表边界；此路径不会调用 resolveRelation，不能照搬策略生成条件的能力。
@@ -679,7 +732,7 @@ ORDER BY r.id LIMIT ? OFFSET ?
 
 原 OR 条件作为整体保留，租户值用占位符绑定，分页参数仍对应原值。允许多个租户时生成 `IN (?, ...)`，空范围生成 `1 = 0`，不限范围则不追加该维度条件。该测试类直接比较完整 SQL 和按占位符顺序解析出的参数值，覆盖无 WHERE、OR 与分页、多值、空范围、不限范围、UNION ALL 及派生 COUNT；集成测试另在 H2 中验证实际查询结果。
 
-普通模式的未受管查询、严格模式的已登记公共查询通常直通，但仍经过语法解析和全局结构检查：JSQLParser 5.4 无法解析的 SELECT、嵌套查询映射、TABLE 查询简写、管道式 FROM 查询及含 INSERT/UPDATE/DELETE 的 CTE 会报错。严格模式还拒绝所有 CTE 和未知表。已确认无需隔离的单表相同 SQL 可命中解析跳过缓存；SQL 或 Mapper 数量变化会重新检查。
+普通模式的未受管查询、严格模式的已登记公共查询，在没有附加本次查询条件时通常直通，但仍经过语法解析和全局结构检查：JSQLParser 5.4 无法解析的 SELECT、嵌套查询映射、TABLE 查询简写、管道式 FROM 查询及含 INSERT/UPDATE/DELETE 的 CTE 会报错。严格模式还拒绝所有 CTE 和未知表。已确认无需隔离的单表相同 SQL 可命中解析跳过缓存；附加查询条件、SQL 或 Mapper 数量变化会重新检查。
 
 原 SQL 和策略条件都检查完整词法 token，包括分号后的尾注释。当前拒绝 MySQL/MariaDB 可执行注释（`/*! ... */`、`/*M! ... */`）、嵌套块注释、`//` 注释、不满足空白要求的 `--text`，以及字符串和引用标识符之外的 `#`。这些形式在解析器与数据库之间可能有不同含义，不能原样放行，也不会通过删除内容来改变查询语义。公共查询、不限制范围和临时忽略同样执行此检查。
 
@@ -695,7 +748,7 @@ ORDER BY r.id LIMIT ? OFFSET ?
 
 **读取和写入使用同一归属来源**
 
-插件只处理 SELECT；租户、环境、测试标记和工作空间的插入填充见[插入监听器](mybatis-flex.md#insert-listeners)。环境缺失或为空白时拒绝插入。租户、工作空间缺少对应上下文时保留实体值，业务入口负责校验预填归属。
+查询插件只处理 SELECT。Flex 插入适用实体时，[已注册的插入监听器](mybatis-flex.md#insert-listeners)按当前归属填充字段。环境缺失或为空白时拒绝插入。租户、工作空间缺少对应上下文时保留实体值，业务入口负责校验预填归属。测试标记未绑定且没有继承值时填充 `false`。
 
 写入目标由本次操作的可信上下文确定。要求归属的新增操作先核实归属，再执行插入，由 Flex 触发已注册的监听器。查询插件对 INSERT、UPDATE、DELETE 直通。修改、删除时应在实际写入条件中保留目标归属、状态和必要的版本约束，并检查影响行数。
 

@@ -277,12 +277,23 @@ KMS 默认路径优先读取默认加密 AK 文件，确认文件缺失后才检
 | `AlibabaCloudOssProperties` / `AlibabaCloudEmailProperties` | `AlibabaCloudProductProperties`，Spring 注入按产品 Bean 名称限定 |
 | 旧 OSS Properties 的 URL、默认连接配置方法 | `AlibabaCloudOssClient` 同名工具方法 |
 | `new AlibabaCloudOssClient(ossClient)` | `defaults(...)` 或 `withCredential(...)` 工厂入口，并保留原连接参数 |
+| `AlibabaCloudCredentialUtils` 的凭据工厂方法 | 按所需来源使用 `AlibabaCloudCredentialsFactory`；KMS 无参默认入口的选择顺序见 [KMS 身份规则](kms.md#显式身份与默认-spi-的选择) |
+| 全局 `setCredentialEncryptor(...)` | 显式读取加密 AK 文件时传入解密函数；默认 KMS 文件路径登记 `WindKmsClientCredentialsDecryptor` SPI，见 [文件凭据](#读取加密-ak-文件) |
+| 旧 `AlibabaCloudKmsCredentialsProvider` | 默认按名取密由 `wind-infra-commons` 的 `DefaultKmsCredentialsProvider` 对接 KMS Provider SPI，见 [CRE 装配](kms.md#cre-启动阶段的依赖顺序) |
 | `new AlibabaCloudEmailMessageSender(sendAccount, properties)` | `AlibabaCloudEmailMessageSender.fromProperties(properties, () -> sendAccount)` |
 | `new AlibabaCloudEmailMessageSender(accountSupplier, properties)` | `AlibabaCloudEmailMessageSender.fromProperties(properties, accountSupplier)` |
 
 邮件自动装配需要 `AlibabaCloudEmailAccountSupplier`。已有动态 `Supplier<String>` 可以用 `oldSupplier::get` 适配；普通 Java 创建入口仍接受 `Supplier<String>`。原邮件 Properties 类没有内置 Spring 前缀，迁移时先核对应用自己的绑定位置。
 
-保留业务 profile，只替换认证 profile，例如由 `prod,ak` 改为 `prod,ack`。高优先级配置省略字段不会删除低优先级的旧值，须检查全部生效来源。验证首次调用和凭据刷新后再切换环境。需要回退时，恢复匹配的构建产物、完整身份配置及 Secret 引用；KMS SPI 和普通 Java 默认入口还需分别核对环境路由。
+### 切换凭据与验证回退
+
+优先保持 `spring.profiles.active` 的完整值不变，单独切换凭据配置和 Secret 引用。使用默认[环境隔离规则和插入监听器](../mybatis-flex.md#insert-listeners)时，从 `prod,ak` 改为 `prod,ack` 会同时改变查询条件和新记录的环境值。旧记录可能查不到，切回后也可能看不到切换期间写入的记录。
+
+采用 [Middleware 的 Logback 模板](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/kafka-logging.md#配置-logback)时，日志配置文件也按完整值选择。内置文件仅对应 `dev`、`sit`、`pre`、`prod` 四个单独的值。使用组合值时需显式指定要加载的日志配置文件。
+
+1. 核对所有生效配置来源，移除旧身份字段。高优先级配置省略字段仍会保留低优先级的旧值。重新装配客户端，分别检查产品身份、KMS 默认 SPI 与普通 Java 默认入口的实际凭据来源。
+2. 在验证环境检查首次资源调用和动态凭据刷新。启用环境隔离时，查询同一条已有记录，再插入测试记录并核对环境列和回读结果。确认日志按预期输出。
+3. 演练回退时，恢复匹配的构建产物、完整身份配置和 Secret 引用，重新核对资源访问、记录可见性和日志。若必须变更 profile，先确定新旧环境值下的数据迁移和回退办法。
 
 ## 产品接入
 

@@ -37,7 +37,7 @@
 </dependency>
 ```
 
-版本由宿主 Wind BOM/依赖管理确定。本分支使用 JDK 25 正式版 ScopedValue，构建与运行均须使用 JDK 25 或更高版本，见[构建与测试](../reference/data-isolation-diagnostics.md#构建与测试)。当前依赖基线为 MyBatis 3.5.19、MyBatis-Flex 1.11.5 和 JSQLParser 5.4。MyBatis-Flex Starter 按应用的 Spring Boot 版本选择；仓内集成测试使用 Spring Boot 4.1.0、Flex Boot 4 Starter 和 H2 2.4.240。
+版本由宿主 Wind BOM/依赖管理确定。本分支使用 JDK 25 正式版 ScopedValue，构建与运行均须使用 JDK 25 或更高版本，见[构建与测试](../reference/data-isolation-diagnostics.md#构建与测试)。当前依赖基线为 MyBatis 3.5.19、MyBatis-Flex 1.11.5 和 JSQLParser 5.4。MyBatis-Flex Starter 按应用的 Spring Boot 版本选择；仓内集成测试使用 Spring Boot 4.1.3、Flex Boot 4 Starter 和 H2 2.4.240。
 
 各能力按需接入：静态 helper 直接调用；TypeHandler 配在需要转换的字段上；插入监听器挂到实体或 Flex 全局配置；读隔离插件单独注册。仅添加依赖不会自动启用这些行为。
 
@@ -46,7 +46,7 @@
 
 ### 常用接口
 
-`MybatisQueryHelper` 把 Wind 的查询契约接到 Flex。它创建或修改 QueryWrapper，实际查询通过调用方提供的 Mapper 方法执行。
+`MybatisQueryHelper` 把 Wind 的查询契约接到 Flex。它创建或修改 QueryWrapper，实际查询通过调用方提供的 Mapper 方法执行。页码与游标的选择、请求和结果模型见 [Middleware 分页与游标指南](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/pagination-and-cursors.md)，本节说明 Flex 执行与转换的接法。
 
 | 方法 | 行为 |
 | --- | --- |
@@ -96,17 +96,33 @@ public final class PaginationExample {
 
 ### 游标分页
 
+下面片段用于始终按数值 `id DESC` 展示的订单列表。`options` 是本次新建、仅按 `id` 排序的 `AbstractCursorQuery`，已接收至多一个 `prevCursor` 或 `nextCursor`；`orderMapper` 是 `BaseMapper<OrderEntity>`，`converter` 将实体转换为保留原 `id` 的 `OrderDTO`。向前翻页先改变 options 的执行方向，再创建 wrapper，让游标比较方向与 SQL 排序一致。
+
 ```java
+import com.mybatisflex.core.query.QueryWrapper;
+import com.wind.common.query.cursor.CursorPagination;
+import com.wind.common.query.supports.QueryOrderType;
+import com.wind.common.query.supports.QueryType;
+import com.wind.mybatis.flex.MybatisQueryHelper;
+
+options.setOrderTypes(new QueryOrderType[]{
+        options.getPrevCursor() == null ? QueryOrderType.DESC : QueryOrderType.ASC});
+options.setQueryType(QueryType.QUERY_RESET);
+QueryWrapper wrapper = MybatisQueryHelper.from(options);
+// 在此追加与本次游标对应的业务筛选条件。
 CursorPagination<OrderDTO> page = MybatisQueryHelper.<OrderEntity, OrderDTO>query(wrapper)
-        .counter(orderMapper::selectCountByQuery)
         .resultQueryFunc(orderMapper::selectListByQuery)
         .converter(converter)
         .cursor(options);
 ```
 
-wrapper 应先通过 from(options) 等方式设置稳定排序，options 为 AbstractCursorQuery。执行器固定使用数值 `id` 构造边界，并按 querySize 取数；转换后的 DTO 也须保留 Wind 游标生成所需的 id。它不是任意字段或复合键的通用游标实现。
+执行器固定使用数值 `id` 构造边界，并按 querySize 取数；转换后的 DTO 也须保留 Wind 游标生成所需的 id。它不是任意字段或复合键的通用游标实现，不要把 `gmt_create, id` 组合排序直接等同于完整的复合游标谓词。
 
-需要文本列时，单独使用 cursorConditionWithTextId 构造条件，再显式查询并转换结果。文本按数据库字符串规则比较，字符串数字不一定按数值排序。向前翻页需要调用方按 Wind 游标约定反转查询排序；执行器不替调用方翻转 ORDER BY，返回列表由 CursorPagination.withQuery 恢复方向。不要把 `gmt_create, id` 组合排序直接等同于完整的复合游标谓词。
+执行器和 `DefaultCursorQueryOptions.prev(...)` 都不替调用方反转排序。只改 wrapper 的 ORDER BY、未同步 options.orderTypes，会让比较符号与排序方向不一致。`cursor()` 返回前通过 `CursorPagination.withQuery` 反转向前查询的记录，恢复展示方向。单独调用 `MybatisQueryHelper.convert(List, query, converter)` 使用的是 `CursorPagination.of`，不会反转记录，调用方须先整理好展示顺序。需要文本列时，单独使用 cursorConditionWithTextId 构造条件，再显式查询并转换结果；文本按数据库字符串规则比较，字符串数字不一定按数值排序。
+
+当前执行器不额外读取一条记录来探测下一页。末页恰好有 querySize 条时，即使已统计总数，仍可能返回 `hasNext=true`；继续请求得到空页是允许的结束路径。总数与游标的公共含义见 [Middleware 结果说明](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/pagination-and-cursors.md#总数与空结果怎样解释)。
+
+当前实现还有一项限制：queryType 为 `COUNT_TOTAL` 时调用 `cursor(options)`，虽会执行 counter，但空记录进入公共结果工厂后会丢弃已算出的 total，返回 `total=-1`、`querySize=0`、`queryType=QUERY_RESET`；`QUERY_BOTH` 查到空页时也会如此。需要总数时，可像本例一样用 `QUERY_RESET` 取记录，另用不含游标边界和分页的相同业务筛选调用 `orderMapper.selectCountByQuery(...)`，单独保留并交付总数，不从空游标页读取它。这是当前实现限制，不代表统计结果本来未知。
 
 query(options) 会根据 AbstractPageQuery/AbstractCursorQuery 分派，其他 WindQuery 实现会报错。执行器和 QueryWrapper 都是一次查询的可变对象，不应作为跨请求共享对象反复使用。count 与列表是两次查询，是否共享一致快照取决于业务事务。
 
@@ -133,8 +149,15 @@ wrapper.and(any);
 
 ### 全文搜索
 
+对同一标题和关键词，以下两种写法任选其一。自然语言模式使用 `matchFullText`。
+
 ```java
 wrapper.and(MybatisQueryMethodHelper.matchFullText(titleColumn, keyword));
+```
+
+需要布尔模式时，将上面一行替换为以下调用。
+
+```java
 wrapper.and(MybatisQueryMethodHelper.matchFullTextWithBoolean(titleColumn, keyword));
 ```
 
@@ -188,7 +211,7 @@ flattenTree 接受非空根节点，返回包含根节点的深度优先前序�
 | TestDataIsolationFieldInsertListener | SettableTestDataIsolationObject | DataIsolationContextHolder.isTestData()，未绑定时为 false |
 | WorkspaceIsolationFieldInsertListener | SettableWorkspaceIsolationObject | DataIsolationContextHolder.getWorkspaceId()，未绑定时保留实体值 |
 
-环境值的权威来源是应用的 Spring profile。`DataIsolationContextHolder.getEnv()` 通过 `ServiceInfoUtils.getSpringProfilesActive()` 读取它，读插件和插入监听器使用同一来源；在 trace 中绑定 ENVIRONMENT 不会覆盖应用 profile。
+环境隔离使用 `spring.profiles.active` 的完整属性值，`DataIsolationContextHolder.getEnv()` 通过 `ServiceInfoUtils.getSpringProfilesActive()` 读取，读插件和插入监听器共用这一来源。该值不会拆分多个 profile，例如 `dev,local` 会作为一个环境字符串；手动设置 active profiles 或采用默认 profile 时，也应确认这个属性实际可读。在 trace 中绑定 ENVIRONMENT 不会覆盖它。
 
 租户、工作空间和测试数据的查询隔离分别识别 `TenantIsolationObject`、`WorkspaceIsolationObject` 和 `TestDataIsolationObject`。需要插入时填充的实体应实现表中的 Settable 子接口，并装配对应监听器；子接口同时满足查询隔离的识别条件。只有 setter 而未实现子接口的对象不会被这些监听器填充。迁移已有实体时，需要同时调整接口声明和全局监听器注册；仅保留原读取接口会停止对应的自动填充。
 

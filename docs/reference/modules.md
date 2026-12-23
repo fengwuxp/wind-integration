@@ -48,11 +48,11 @@
 
 | artifactId | 在什么情况下使用 |
 | --- | --- |
-| [wind-office-core](../../office/core/pom.xml) | 定义文档导入导出任务、转换行数据，或使用 CSV 读写器。 |
-| [wind-office-excel](../../office/excel/pom.xml) | 使用基于 EasyExcel 的 Excel 读写、导入任务和模板渲染。 |
+| [wind-office-core](../../office/core/pom.xml) | 定义文档任务、状态及格式化契约；使用流程见 [Excel 指南](../guides/excel.md)。 |
+| [wind-office-excel](../guides/excel.md) | Excel 与 CSV 读写、导入导出任务、动态列和多 Sheet 渲染。 |
 | [wind-metrics](../guides/metrics.md) | 定义指标、生成统计 SQL、计算结果。宿主应用提供事实表映射、查询执行与快照存储。 |
 | [wind-money](../../wind-money/pom.xml) | 在内存中表示金额与币种，进行同币种运算和精度转换。应用定义输入校验、舍入及交易规则。 |
-| [wind-im](../../wind-im/pom.xml) | 建立 Socket.IO 会话、发送和路由即时消息。业务应用接入聊天会话、消息存储等 SPI。 |
+| [wind-im](../guides/instant-messaging.md) | 接入 Socket.IO 连接、聊天会话、消息与路由；应用提供认证、成员与存储规则，当前投递限制见指南。 |
 | [wind-workflow](../guides/workflow.md) | 根据定义和业务变量解析路径，无需云客户端。应用负责候选人解析、任务推进和实例保存。 |
 
 ## 构建与旧工程迁移

@@ -17,7 +17,9 @@
 
 ## 从提交申请到留下审批结果
 
-1. 提交申请时，应用取得本次采用的审批定义、金额等可信业务数据，将条件变量放入上下文。解析器同步返回路径，宿主据此创建审批实例，并保存定义版本和此次选定的路径，使后续处理可以沿用提交时的规则。
+本例要求路径到达指定终点 `end`。有流转规则时，审批入口会过滤掉终点，仅凭审批节点列表无法判断是否到达。应用在创建实例前先校验完整路径。
+
+1. 提交申请时，应用取得审批定义和可信的申请金额，将金额放入上下文。调用通用入口，按与审批入口相同的顺序选取第一条路径。没有路径或末节点不是 `end` 时拒绝提交。校验通过后，从同一条路径提取审批和抄送节点，创建实例，保存定义版本和选定的完整路径。
 2. 进入主管节点时，应用解析候选人，建立待办。用户操作时，应用校验实际操作者资格，保存同意或拒绝的记录，并按该节点的决策策略判断是否可以推进。
 3. 主管通过后，应用根据已选路径决定结束审批还是建立财务待办。审批拒绝、加签、抄送、通知和业务动作的执行时机均由宿主处理。若任务允许重复提交或跨进程恢复，实例状态和任务处理记录也是去重、恢复的依据。
 
@@ -25,17 +27,19 @@
 
 ## 接入并运行示例
 
-应用引入 `com.wind.integration:wind-workflow`，版本可由 `wind-integration-dependencies` 管理。模块传递引入流程参与者契约和表达式求值依赖。下例是可直接在应用类路径上运行的 Java 主类，使用内存中的定义，打印两种金额实际选中的审批节点。[模块依赖](../../wind-workflow/pom.xml)
+应用引入 `com.wind.integration:wind-workflow`，版本可由 `wind-integration-dependencies` 管理。模块传递引入流程参与者契约和表达式求值依赖。下例是可直接在应用类路径上运行的 Java 主类，使用内存中的定义，由应用校验终点并打印两种金额实际选中的审批节点。[模块依赖](../../wind-workflow/pom.xml)
 
 ```java
-import com.wind.integration.approval.ApprovalExecutionPathResolver;
 import com.wind.integration.approval.ApprovalFlowDefinition;
 import com.wind.integration.approval.ApprovalFlowDefinition.ApprovalNode;
 import com.wind.integration.approval.ApprovalFlowDefinition.ApprovalNodeType;
 import com.wind.integration.workflow.WorkflowDefinition.Transition;
+import com.wind.integration.workflow.WorkflowExecutionPathResolver;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 public class PurchaseApprovalExample {
     public static void main(String[] args) {
@@ -47,9 +51,20 @@ public class PurchaseApprovalExample {
                 edge("manager", "end", "#amount <= 100000"),
                 edge("manager", "finance", "#amount > 100000"), edge("finance", "end", null)));
 
+        var nodes = flow.getNodes().stream().collect(Collectors.toMap(ApprovalNode::getId, Function.identity()));
         for (int amount : List.of(100000, 100001)) {
-            var approvals = ApprovalExecutionPathResolver.eval(flow, Map.of("amount", amount));
-            System.out.println(amount + " " + approvals.stream().map(ApprovalNode::getId).toList());
+            var paths = WorkflowExecutionPathResolver.eval(flow, Map.of("amount", amount));
+            if (paths.isEmpty()) {
+                throw new IllegalStateException("没有可用的审批路径");
+            }
+            var path = paths.getFirst();
+            if (!"end".equals(path.getLast())) {
+                throw new IllegalStateException("审批路径未到达终点 " + path);
+            }
+            var approvals = path.stream().map(nodes::get)
+                    .filter(node -> node.getType() == ApprovalNodeType.APPROVAL || node.getType() == ApprovalNodeType.CC)
+                    .map(ApprovalNode::getId).toList();
+            System.out.println(amount + " " + approvals);
         }
     }
 
@@ -71,6 +86,8 @@ public class PurchaseApprovalExample {
 ```
 
 输出为 `100000 [manager]` 和 `100001 [manager, finance]`。示例只设置路径计算会读取的字段。应用若对完整定义执行 Bean Validation，需按自己的校验入口补齐节点名称、策略和全局配置等必填字段。
+
+将第一条金额条件改为 `#amount < 100000` 再运行。金额恰好为 10 万元时，主管的两条出边都不成立。此时 `ApprovalExecutionPathResolver.eval(flow, Map.of("amount", 100000))` 仍会返回主管节点，而上例会因路径止于 `[start, manager]` 抛出异常。
 
 ## 默认值和定义错误
 

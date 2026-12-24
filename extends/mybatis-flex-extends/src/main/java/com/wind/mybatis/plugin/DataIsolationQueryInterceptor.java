@@ -32,17 +32,73 @@ import java.util.Set;
 import java.util.function.Function;
 
 /**
- * 在 MyBatis Executor 执行 SELECT 前，依据当前工厂登记的 BaseMapper 实体为查询绑定读取范围。
+ * 在 MyBatis {@link Executor} 执行 {@code SELECT} 前，将当前请求的行级读取范围写入查询条件。
+ * 拦截四参数和六参数 {@code query} 以及 {@code queryCursor}。功能授权、写入时的字段填充、
+ * 修改或删除前的对象权限检查由业务侧负责，本插件不拦截 {@code INSERT}、{@code UPDATE} 或 {@code DELETE}。
  *
- * <p>只执行显式传入的策略，按优先级升序求值，同值保持输入顺序。策略内保留 OR 分组，
- * 各策略条件、本次附加条件和原筛选条件取 AND。空条件列表表示本策略不追加限制，空授权范围须返回恒假条件。
+ * <p>选择模式时，先确定目标 {@code SqlSessionFactory} 是否要求所有实体都明确声明隔离方式。
+ * <ul>
+ *     <li>普通模式用 {@code new DataIsolationQueryInterceptor(strategies)}，适合逐步接入或混合数据源。
+ *     查询通过通用检查后，若整条 SQL 既未命中策略，也没有 {@link #addCondition addCondition} 附加条件，则保留原 SQL。
+ *     未登记表或未匹配策略的表不会自动获得保护。</li>
+ *     <li>需要逐表确认覆盖时，用严格模式 {@link #strict(List, Set) strict(strategies, publicEntities)}。
+ *     每个已登记实体必须匹配策略或列入 {@code publicEntities}，两者互斥。
+ *     引用未登记的物理表或带 Schema 前缀的表名时拒绝查询。</li>
+ * </ul>
  *
- * <p>实例可并发复用，按工厂缓存元数据和改写计划。策略须线程安全，每次查询独立求值，
- * 先固定已检查的 SQL 和绑定参数，再生成或更新缓存键。
+ * <p>沿用 {@link com.wind.mybatis.isolation.FieldDataIsolationStrategy} 示例中的工作空间规则和订单分组。
+ * 在工厂投入使用前注册插件，全部 Mapper 就绪后再做启动校验。
+ * <pre>{@code
+ * var baseStrategy = FieldDataIsolationStrategy.withDefaults(List.of(workspaces));
+ * var rbacStrategy = FieldDataIsolationStrategy.grouped(List.of(orders)).withOrder(10);
+ * var interceptor = new DataIsolationQueryInterceptor(List.of(baseStrategy, rbacStrategy));
+ * var configuration = sqlSessionFactory.getConfiguration();
+ * configuration.addInterceptor(interceptor);
  *
- * <p>不裁决业务授权，不拦截写操作。受控查询限于单表、派生包装、UNION 和限定的正向 WHERE EXISTS，
- * 超出支持范围或结果映射包含嵌套查询时拒绝执行。
+ * // 在 SmartInitializingSingleton 回调中验证分组策略，防止只注册了基础策略。
+ * interceptor.validate(configuration, rbacStrategy, OrderEntity.class);
+ * }</pre>
  *
+ * <p>查询时可进一步限定订单主键。使用同一工厂的 Mapper，计数只反映本次可见的订单数。
+ * <pre>{@code
+ * var selected = FieldCondition.ofValues("id", allowedOrderIds);
+ * var query = DataIsolationQueryInterceptor.addCondition(
+ *         QueryWrapper.create(), OrderEntity.class, selected::toCondition);
+ * long visibleCount = orderMapper.selectCountByQuery(query);
+ * }</pre>
+ *
+ * <p>每次查询按以下顺序准备，任一步失败都会中止查询。
+ * <ol>
+ *     <li>检查 {@link ResultMap}，拒绝带 {@code nestedQueryId} 的嵌套查询，包括 {@code <association>} 和
+ *     {@code <collection>} 的即时或懒加载。再按当前 {@link Configuration} 注册的 MyBatis-Flex {@code BaseMapper}
+ *     元数据识别实际读取物理表的叶查询。</li>
+ *     <li>每个叶查询按 {@link DataIsolationStrategy#getOrder()} 升序求值，同序保持注册顺序。
+ *     原 {@code WHERE}、所有适用策略的条件和本次附加条件取 {@code AND}，值通过 {@code ?} 绑定。
+ *     策略返回空列表表示不追加条件，拒绝所有行须返回 {@code 1 = 0}。</li>
+ *     <li>复制 {@link MappedStatement} 并固定已检查的 {@link BoundSql}，防止下游插件重读 {@code SqlSource} 时得到另一条 SQL。
+ *     六参数 {@code query} 替换 {@code BoundSql} 时同步重算传入的 {@link CacheKey}，确保二级缓存能区分不同读取范围。</li>
+ * </ol>
+ *
+ * <p>受控查询支持单表、带别名的 {@code FROM (SELECT ...)} 派生表（如分页计数）以及
+ * {@code UNION [ALL | DISTINCT]}。各分支的物理表都须登记，逐个分支独立求值。
+ * 受控主查询拒绝 {@code JOIN}、{@code WITH}（CTE）和不受支持的子查询。
+ * 尾随第二条语句、跨方言有歧义的注释或转义字面量也会被拒绝，失败时不会退回原 SQL 执行。
+ *
+ * <p>业务 SQL 的 {@code WHERE EXISTS (SELECT 1 ...)} 只允许出现在保持正向语义的布尔分支上，
+ * 例如直接用 {@code AND} 或 {@code OR} 连接，不能取反或藏在函数中。内表须已登记、无隔离策略且不带 Schema，
+ * 内部至多允许一次受限的 {@code INNER JOIN ... ON}。策略生成的关系条件另按 {@link DataIsolationStrategy#resolveRelation} 处理。
+ *
+ * <p>策略和回调支持并发时，同一拦截器可跨线程和工厂复用。工厂元数据按 {@code Configuration} 弱键缓存，
+ * 最多保留 32 份，缓存键不阻碍配置回收。单表改写计划按 SQL 字符数和参数索引等估算权重并限制总量，闲置 30 分钟过期。
+ * 两者都不缓存授权结果。涉及实时撤权、转派或任职到期时，建议配置 {@code localCacheScope=STATEMENT}
+ * 并关闭 MyBatis 二级缓存，避免复用旧查询结果。
+ *
+ * <p>正常查询不写 {@code INFO} 日志。准备阶段拒绝查询时，{@code WARN} 记录阶段、异常类型和 {@code causeType}，
+ * 不记录 SQL 原文或参数。排障时可在单个实例上临时开启 {@code DEBUG} 查看准备耗时和 {@code sqlChanged}，
+ * 或用 {@code TRACE} 对比改写前后的结构。字面量替换为 {@code <literal>}，无法安全展示时省略 SQL。
+ *
+ * @see DataIsolationStrategy
+ * @see com.wind.mybatis.isolation.FieldDataIsolationStrategy
  * @author wuxp
  * @since 2026-10-16
  */
@@ -74,10 +130,11 @@ public final class DataIsolationQueryInterceptor implements Interceptor {
             .build();
 
     /**
-     * 使用普通模式，对未匹配策略的实体仍执行本次附加条件。
+     * 创建普通模式拦截器。已登记实体即使没有匹配策略，也能通过 {@link #addCondition} 限定本次查询。
+     * 需要发现漏配策略或未登记表时使用 {@link #strict(List, Set)}。
      *
-     * @param strategies 非空的隔离策略集合
-     * @throws IllegalArgumentException 策略集合为空
+     * @param strategies 全部读取策略，按求值顺序升序排列，同序保持列表顺序
+     * @throws IllegalArgumentException 策略列表为空
      */
     public DataIsolationQueryInterceptor(List<? extends DataIsolationStrategy> strategies) {
         this(strategies, false, Set.of());
@@ -96,13 +153,16 @@ public final class DataIsolationQueryInterceptor implements Interceptor {
     }
 
     /**
-     * 严格模式要求每个已登记实体匹配策略或明确声明为公共实体，未知物理表拒绝查询。
-     * 公共声明不能覆盖适用策略，所有声明仍须在实际工厂登记 BaseMapper。
+     * 创建要求逐个实体明确隔离方式的拦截器。公共实体也须登记 {@code BaseMapper}，且不能同时匹配策略。
+     * 单次附加条件不能代替策略登记。
      *
-     * @param strategies 完整策略集合
-     * @param publicEntities 明确无需隔离的实体，不接受表名或请求输入
-     * @return 严格覆盖的查询拦截器
-     * @throws IllegalArgumentException 策略集合为空
+     * <p>创建时只保存配置。调用 {@link #validate(Configuration, Class[]) validate} 或首次查询时才检查工厂映射和策略覆盖。
+     * 若多个工厂的公共实体清单不同，应分别创建拦截器。
+     *
+     * @param strategies     适用于该工厂的全部读取策略
+     * @param publicEntities 明确无需常驻隔离策略的实体类，没有公共实体时传空集合
+     * @return 严格模式拦截器
+     * @throws IllegalArgumentException 策略列表为空
      */
     public static DataIsolationQueryInterceptor strict(List<? extends DataIsolationStrategy> strategies,
                                                        Set<Class<?>> publicEntities) {
@@ -110,16 +170,19 @@ public final class DataIsolationQueryInterceptor implements Interceptor {
     }
 
     /**
-     * 为最终 Flex 查询累加可信条件，作用于精确匹配实体的每个物理表叶查询，不作用于关系内表。
-     * 条件构造函数按实际别名生成参数化谓词，不接收外部 SQL，不执行 I/O。
+     * 在原 {@link QueryWrapper} 上追加一条可信条件，进一步缩小本次查询的可见范围。
+     * 重复调用按 {@code AND} 累加，作用于所有精确匹配目标实体的根查询分支，不传入关系内表。
      *
-     * <p>参数须为 QueryWrapper 或通过 FlexConsts.QUERY 传递，允许 Flex 计数的单一 FROM 派生包装。
-     * 附在其他参数或子查询上、目标实体缺失、构造失败或返回 null 时均拒绝查询。
+     * <p>把条件加在最终根查询上，将查询对象直接作为 Mapper 参数或通过 {@code FlexConsts.QUERY} 绑定。
+     * 分页计数生成的单一 {@code FROM} 派生包装会保留条件。
+     * 若目标实体未出现在根查询中，或条件挂在非标准参数、{@code UNION} 子分支、
+     * 投影、{@code WHERE}、{@code HAVING}、{@code JOIN}、{@code ON} 或 {@code WITH} 的子查询中，拦截器会在执行时拒绝查询。
      *
-     * @param wrapper 保留附加条件的本次查询对象，不跨请求复用可变授权闭包
-     * @param entityType 已在实际 SqlSessionFactory 登记的精确实体类型
-     * @param condition 可信条件构造函数
-     * @return 同一个查询对象
+     * @param wrapper    本次查询对象，条件随对象保留，携带请求范围时不要跨请求复用
+     * @param entityType 已在当前工厂登记 {@code BaseMapper} 的精确实体类
+     * @param condition  按当前表别名构造参数化条件的可信回调，不得拼接外部 SQL、执行数据库查询或返回 {@code null}
+     * @return 已追加条件的原查询对象
+     * @throws IllegalArgumentException 查询对象中已有的附加条件数据格式无效
      */
     @NullMarked
     public static QueryWrapper addCondition(QueryWrapper wrapper, Class<?> entityType,
@@ -128,12 +191,16 @@ public final class DataIsolationQueryInterceptor implements Interceptor {
     }
 
     /**
-     * 在工厂完成 Mapper 登记后预热元数据，校验安装状态及必须受保护的实体，不读取请求范围。
-     * requiredEntities 可从应用已有资源登记提取。策略自身的业务边界仍由应用校验。
+     * 全部 Mapper 登记后，检查当前工厂已安装本拦截器，并确认指定实体各自至少匹配一条策略。
+     * 校验只读取静态映射，不调用请求级范围供应者。
      *
-     * @param configuration 实际业务工厂配置
-     * @param requiredEntities 必须有实体映射且匹配隔离策略的实体
-     * @throws IllegalStateException 工厂未安装本拦截器或实体缺少策略覆盖
+     * <p>例如，订单只匹配租户规则就能通过此项检查。若还必须应用 RBAC 分组策略，
+     * 请用 {@link #validate(Configuration, DataIsolationStrategy, Class[])} 单独校验该策略。
+     *
+     * @param configuration    业务 Mapper 所属工厂的配置
+     * @param requiredEntities 必须登记 {@code BaseMapper} 且至少匹配一条策略的实体类
+     * @throws IllegalArgumentException 无法解析 Mapper 实体、字段绑定无效或同表实体的隔离映射冲突
+     * @throws IllegalStateException 当前拦截器实例未安装、必需实体缺少策略覆盖或违反严格模式的登记要求
      */
     public void validate(Configuration configuration, Class<?>... requiredEntities) {
         validateInstallation(configuration);
@@ -141,12 +208,17 @@ public final class DataIsolationQueryInterceptor implements Interceptor {
     }
 
     /**
-     * 校验当前工厂安装了本拦截器，且指定策略实例静态覆盖全部必需实体。不会读取请求范围或分组。
+     * 在全部 Mapper 就绪后，检查本拦截器已安装，且指定策略实例已注册并覆盖每个必需实体。
+     * 只检查静态匹配，不调用范围或分组供应者，也不判断某次请求能看到哪些行。
      *
-     * @param configuration 实际业务工厂配置
-     * @param requiredStrategy 必须在本拦截器中登记的策略实例
-     * @param requiredEntities 必须已登记 BaseMapper 且由指定策略保护的实体
-     * @throws IllegalStateException 安装、登记或策略覆盖不完整
+     * <p>按引用相等（{@code ==}）核对策略。若用 {@code withOrder(10)} 调整了顺序，
+     * 须传入注册时保存的返回值。原实例和再次调用生成的实例都不能替代它。
+     *
+     * @param configuration    业务 Mapper 所属工厂的配置
+     * @param requiredStrategy 实际注册到本拦截器的策略实例
+     * @param requiredEntities 必须登记 {@code BaseMapper} 且由该策略覆盖的实体类
+     * @throws IllegalArgumentException 无法解析 Mapper 实体、字段绑定无效或同表实体的隔离映射冲突
+     * @throws IllegalStateException 当前拦截器未安装、指定实例未注册、必需实体未被该实例覆盖或违反严格模式的登记要求
      */
     public void validate(Configuration configuration, DataIsolationStrategy requiredStrategy, Class<?>... requiredEntities) {
         validateInstallation(configuration);
@@ -163,6 +235,15 @@ public final class DataIsolationQueryInterceptor implements Interceptor {
         }
     }
 
+    /**
+     * 为当前查询固定经过检查的 SQL 和参数，再交给后续插件与执行器。非 {@code SELECT} 调用直接转交。
+     *
+     * @param invocation 当前执行器调用
+     * @return 后续调用返回的查询结果或游标
+     * @throws IllegalArgumentException 实体映射、隔离条件或附加条件的绑定无效
+     * @throws IllegalStateException 查询结构不受支持、严格模式覆盖不完整或必要的隔离范围缺失
+     * @throws Throwable 策略求值或后续调用抛出的其他异常
+     */
     @Override
     public Object intercept(Invocation invocation) throws Throwable {
         Object[] args = invocation.getArgs();

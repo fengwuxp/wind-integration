@@ -14,10 +14,17 @@ import com.wind.integration.core.context.DataIsolationQueryIgnoreHolder;
 import com.wind.integration.core.model.TenantIsolationObject;
 import com.wind.integration.core.model.TestDataIsolationObject;
 import com.wind.integration.core.model.UserIsolationObject;
+import com.wind.mybatis.encrypt.StringEncryptTypeHandler;
 import com.wind.mybatis.isolation.DataIsolationScope;
+import com.wind.mybatis.isolation.DataIsolationStrategy.Condition;
+import com.wind.mybatis.isolation.DataIsolationStrategy.EntityMetadata;
+import com.wind.mybatis.isolation.DataIsolationStrategy.QueryContext;
 import com.wind.mybatis.isolation.DataIsolationStrategy.FieldRule;
 import com.wind.mybatis.isolation.DataIsolationStrategy;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.ConditionGroup;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.EntityGroupRule;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.FieldCondition;
 import lombok.Getter;
 import lombok.Setter;
 import org.apache.ibatis.annotations.Select;
@@ -27,12 +34,20 @@ import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
+import org.apache.ibatis.type.JdbcType;
+import org.apache.ibatis.type.StringTypeHandler;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.sql.DataSource;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -44,6 +59,7 @@ import static com.wind.integration.core.enums.DataIsolationDimensions.TEST_DATA;
 import static com.wind.integration.core.enums.DataIsolationDimensions.USER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -180,7 +196,10 @@ class FieldDataIsolationStrategyIntegrationTests {
     void testDimensionOverrideCombinesWithAdditionalFieldStrategy() {
         FieldDataIsolationStrategy defaults = FieldDataIsolationStrategy.withDefaults(List.of(
                 FieldRule.forDimension(TENANT, "tenantId", () -> DataIsolationScope.of(20L))));
-        DataIsolationQueryInterceptor interceptor = new DataIsolationQueryInterceptor(List.of(defaults, fieldsFor(ScopedItem.class)));
+        FieldDataIsolationStrategy ordered = defaults.withOrder(10);
+        assertEquals(0, defaults.getOrder());
+        assertEquals(10, ordered.getOrder());
+        DataIsolationQueryInterceptor interceptor = new DataIsolationQueryInterceptor(List.of(ordered, fieldsFor(ScopedItem.class)));
         SqlSessionFactory factory = factory(interceptor, ScopedMapper.class);
 
         DataIsolationContextHolder.runWith(Map.of(TENANT, 10L), () -> {
@@ -247,6 +266,7 @@ class FieldDataIsolationStrategyIntegrationTests {
             assertEquals(List.of(), plainIds(mapper));
             assertEquals(0L, mapper.selectCountByQuery(QueryWrapper.create()));
             ownerScope = DataIsolationScope.unrestrictedScope();
+            assertSame(DataIsolationScope.UNRESTRICTED, ownerScope);
             assertEquals(List.of(1L, 2L, 3L), plainIds(mapper));
             ownerScope = DataIsolationScope.of("alice");
             assertEquals(List.of(1L, 3L), plainIds(mapper));
@@ -291,12 +311,12 @@ class FieldDataIsolationStrategyIntegrationTests {
         DataIsolationStrategy last = new FieldDataIsolationStrategy(List.of(new FieldRule(PlainItem.class, "departmentId", () -> {
             executionOrder.add("department");
             return DataIsolationScope.of(100L);
-        })), 100);
+        }))).withOrder(100);
         DataIsolationStrategy first = strategy(-100, "unrestricted", executionOrder, context -> List.of());
         DataIsolationStrategy middle = new FieldDataIsolationStrategy(List.of(new FieldRule(PlainItem.class, "ownerId", () -> {
             executionOrder.add("owner");
             return DataIsolationScope.of("alice");
-        })), 0);
+        })));
         SqlSessionFactory factory = factory(new DataIsolationQueryInterceptor(List.of(FieldDataIsolationStrategy.withDefaults(List.of()), last, first, middle)), PlainMapper.class);
 
         try (SqlSession session = factory.openSession()) {
@@ -417,6 +437,79 @@ class FieldDataIsolationStrategyIntegrationTests {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(classes = {StringWorkspace.class, GenericStringWorkspace.class})
+    void testStringWorkspaceRejectsNumericScope(Class<?> type) {
+        QueryContext context = workspaceContext(type);
+        FieldDataIsolationStrategy fields = new FieldDataIsolationStrategy(List.of(
+                new FieldRule(type, "workspaceId", () -> DataIsolationScope.of(10L))));
+
+        assertTrue(fields.supports(context.entity()));
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> fields.resolve(context));
+        assertEquals("Isolation scope value type does not match property: " + type.getName() + ".workspaceId", failure.getMessage());
+    }
+
+    @Test
+    void testGenericLongWorkspaceResolvesBaseAndGroupedValues() {
+        QueryContext context = workspaceContext(GenericLongWorkspace.class);
+        FieldDataIsolationStrategy fields = new FieldDataIsolationStrategy(List.of(
+                new FieldRule(GenericLongWorkspace.class, "workspaceId", () -> DataIsolationScope.of(10L))));
+        assertEquals(List.of(Condition.of("w.workspace_key = ?", 10L)), fields.resolve(context));
+        ConditionGroup group = new ConditionGroup(List.of(FieldCondition.ofValues("workspaceId", List.of("10"))), List.of());
+        assertEquals(List.of(10L), group.toCondition(context, Set.of("workspaceId")).values());
+    }
+
+    @Test
+    void testEncryptedIsolationPropertyRejectedAtStaticBinding() {
+        EntityMetadata entity = workspaceContext(EncryptedWorkspace.class).entity();
+        FieldDataIsolationStrategy base = new FieldDataIsolationStrategy(List.of(
+                new FieldRule(entity.type(), "workspaceId", () -> DataIsolationScope.of("alpha"))));
+        FieldDataIsolationStrategy grouped = FieldDataIsolationStrategy.grouped(List.of(
+                new EntityGroupRule(entity.type(), Set.of("workspaceId"), List::of)));
+        for (FieldDataIsolationStrategy fields : List.of(base, grouped)) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> fields.supports(entity));
+            assertEquals("Encrypted column cannot be used as SQL isolation property: "
+                    + entity.type().getName() + ".workspaceId", error.getMessage());
+        }
+    }
+
+    @Test
+    void testCustomHandlerAppliesToBaseAndGroupedParameters() {
+        QueryContext context = new QueryContext("handled.ids", "field_plain_item", "h",
+                new EntityMetadata(HandledItem.class, Map.of("ownerId", "owner_key")));
+        Condition.TypedValue typed = new Condition.TypedValue("ALICE", String.class, LowerCaseHandler.class, JdbcType.VARCHAR);
+        assertEquals(Condition.of("h.owner_key = ?", typed), FieldCondition.ofValues("ownerId", List.of("ALICE")).toCondition(context));
+
+        FieldRule base = new FieldRule(HandledItem.class, "ownerId", () -> ownerScope);
+        EntityGroupRule groupRule = new EntityGroupRule(HandledItem.class, Set.of("ownerId"), () -> List.of(
+                new ConditionGroup(List.of(FieldCondition.ofValues("ownerId", List.of("ALICE", "BOB"))), List.of())));
+        FieldDataIsolationStrategy fields = FieldDataIsolationStrategy.grouped(List.of(base), List.of(groupRule));
+        try (SqlSession session = factory(new DataIsolationQueryInterceptor(List.of(fields)), HandledMapper.class).openSession()) {
+            HandledMapper mapper = session.getMapper(HandledMapper.class);
+            ownerScope = DataIsolationScope.of("ALICE");
+            assertEquals(List.of(1L, 3L), mapper.ids());
+            ownerScope = DataIsolationScope.of("BOB");
+            assertEquals(List.of(2L), mapper.ids());
+        }
+    }
+
+    @Test
+    void testBaseFieldInLimit() {
+        QueryContext context = workspaceContext(StringWorkspace.class);
+        FieldDataIsolationStrategy fields = new FieldDataIsolationStrategy(List.of(
+                new FieldRule(StringWorkspace.class, "workspaceId", () -> ownerScope)));
+        ownerScope = DataIsolationScope.ofValues(Collections.nCopies(1000, "alpha"));
+        assertEquals(1000, fields.resolve(context).getFirst().values().size());
+        ownerScope = DataIsolationScope.ofValues(Collections.nCopies(1001, "alpha"));
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> fields.resolve(context));
+        assertEquals("Isolation IN clause exceeds maximum parameter limit (1000): workspaceId", error.getMessage());
+    }
+
+    private static QueryContext workspaceContext(Class<?> type) {
+        EntityMetadata entity = new EntityMetadata(type, Map.of("workspaceId", "workspace_key"));
+        return new QueryContext("workspace.read", "workspaces", "w", entity);
+    }
+
     private FieldDataIsolationStrategy fieldsFor(Class<?> entityType) {
         return new FieldDataIsolationStrategy(List.of(new FieldRule(entityType, "ownerId", () -> ownerScope)));
     }
@@ -484,6 +577,54 @@ class FieldDataIsolationStrategyIntegrationTests {
         @Column("owner_key")
         private String ownerId;
         private Long departmentId;
+    }
+
+    static class StringWorkspace {
+        private String workspaceId;
+    }
+
+    static class BaseWorkspace<T> {
+        private T workspaceId;
+    }
+
+    static class GenericStringWorkspace extends BaseWorkspace<String> {
+    }
+
+    static class GenericLongWorkspace extends BaseWorkspace<Long> {
+    }
+
+    static class EncryptedWorkspace {
+        @Column(typeHandler = StringEncryptTypeHandler.class)
+        private String workspaceId;
+    }
+
+    @Getter
+    @Setter
+    @Table("field_plain_item")
+    static class HandledItem {
+        @Id
+        private Long id;
+        @Column(value = "owner_key", typeHandler = LowerCaseHandler.class, jdbcType = JdbcType.VARCHAR)
+        private String ownerId;
+    }
+
+    /**
+     * 通过大小写转换验证隔离条件绑定时保留列处理器与 JDBC 类型。
+     *
+     * @author wuxp
+     * @since 2026-12-24
+     */
+    public static class LowerCaseHandler extends StringTypeHandler {
+        @Override
+        public void setNonNullParameter(PreparedStatement statement, int index, String parameter, JdbcType jdbcType) throws SQLException {
+            assertEquals(JdbcType.VARCHAR, jdbcType);
+            statement.setString(index, parameter.toLowerCase(Locale.ROOT));
+        }
+    }
+
+    interface HandledMapper extends BaseMapper<HandledItem> {
+        @Select("SELECT id FROM field_plain_item ORDER BY id")
+        List<Long> ids();
     }
 
     interface ScopedMapper extends BaseMapper<ScopedItem> {

@@ -1,26 +1,27 @@
 package com.wind.mybatis.plugin;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.mybatisflex.core.BaseMapper;
 import com.mybatisflex.core.table.TableInfo;
 import com.mybatisflex.core.table.TableInfoFactory;
 import com.wind.common.WindConstants;
-import com.wind.common.util.ExecutorServiceUtils;
 import com.wind.mybatis.flex.MybatisFlexReadParameters;
 import com.wind.mybatis.isolation.DataIsolationStrategy;
 import com.wind.mybatis.isolation.DataIsolationStrategy.Condition;
+import com.wind.mybatis.isolation.DataIsolationStrategy.Condition.TypedValue;
 import com.wind.mybatis.isolation.DataIsolationStrategy.EntityMetadata;
 import com.wind.mybatis.isolation.DataIsolationStrategy.QueryContext;
-import com.wind.mybatis.isolation.FieldDataIsolationStrategy;
 import lombok.extern.slf4j.Slf4j;
 import net.sf.jsqlparser.JSQLParserException;
 import net.sf.jsqlparser.expression.Expression;
-import net.sf.jsqlparser.expression.ExpressionVisitorAdapter;
 import net.sf.jsqlparser.expression.JdbcNamedParameter;
 import net.sf.jsqlparser.expression.JdbcParameter;
 import net.sf.jsqlparser.expression.LongValue;
-import net.sf.jsqlparser.expression.NotExpression;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
+import net.sf.jsqlparser.expression.operators.conditional.OrExpression;
 import net.sf.jsqlparser.expression.operators.relational.ExistsExpression;
+import net.sf.jsqlparser.expression.operators.relational.IsBooleanExpression;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.parser.CCJSqlParser;
 import net.sf.jsqlparser.parser.CCJSqlParserConstants;
@@ -28,6 +29,7 @@ import net.sf.jsqlparser.parser.CCJSqlParserTreeConstants;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.parser.Node;
 import net.sf.jsqlparser.parser.Token;
+import net.sf.jsqlparser.parser.TokenMgrException;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.FromItem;
 import net.sf.jsqlparser.statement.select.Join;
@@ -44,12 +46,13 @@ import org.apache.ibatis.mapping.BoundSql;
 import org.apache.ibatis.mapping.MappedStatement;
 import org.apache.ibatis.mapping.ParameterMapping;
 import org.apache.ibatis.session.Configuration;
+import org.apache.ibatis.type.TypeHandler;
+import org.apache.ibatis.type.TypeHandlerRegistry;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -63,6 +66,8 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 
 import static net.sf.jsqlparser.parser.CCJSqlParserConstants.K_TABLE;
@@ -80,6 +85,10 @@ final class SelectIsolationRewriter {
 
     private static final String THREAD_NAME_PREFIX = "wind-isolation-parser-";
 
+    private static final long MAX_PLAN_CACHE_WEIGHT = 1024 * 1024L;
+
+    private static final Duration PLAN_IDLE_TTL = Duration.ofMinutes(30);
+
     private static final ExecutorService PARSER_EXECUTOR = createParserExecutor();
 
     private final ExecutorService parserExecutor;
@@ -88,24 +97,17 @@ final class SelectIsolationRewriter {
 
     private final Map<String, TableBinding> tables;
 
-    private final Set<Class<?>> protectedEntities;
+    private final Map<Class<?>, TableBinding> protectedEntities;
 
     private final Set<String> unqualifiedTables;
 
     private final int mapperCount;
 
-    /**
-     * 已确认无需隔离的单表 SQL 缓存。
-     * key 为 MyBatis 语句 ID，value 为该语句最近一次确认的 SQL；仅 SQL 完全一致时跳过解析。
-     * 缓存由多线程共享，按最近访问顺序最多保留 256 条；Mapper 元数据刷新时随重写器重建。
-     */
-    private final Map<String, String> unisolatedStatements = Collections.synchronizedMap(
-            new LinkedHashMap<>(16, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
-                    return size() > 256;
-                }
-            });
+    private final Cache<StatementSqlKey, SingleTablePlan> plans = Caffeine.newBuilder()
+            .maximumWeight(MAX_PLAN_CACHE_WEIGHT)
+            .weigher(SelectIsolationRewriter::weighPlan)
+            .expireAfterAccess(PLAN_IDLE_TTL)
+            .build();
 
     SelectIsolationRewriter(Configuration configuration, DataIsolationStrategy... strategies) {
         this(configuration, false, Set.of(), strategies);
@@ -133,7 +135,7 @@ final class SelectIsolationRewriter {
         Set<String> unqualified = new HashSet<>();
         Set<String> qualified = new HashSet<>();
         Set<Class<?>> entities = new HashSet<>();
-        Set<Class<?>> protectedTypes = new HashSet<>();
+        Map<Class<?>, TableBinding> protectedTypes = new HashMap<>();
         for (Class<?> mapper : mappers) {
             if (!BaseMapper.class.isAssignableFrom(mapper)) {
                 continue;
@@ -150,7 +152,7 @@ final class SelectIsolationRewriter {
             validateEntityCoverage(binding, publicEntities);
             String name = simpleName(table.getTableName());
             if (!binding.strategies().isEmpty()) {
-                protectedTypes.add(entity.type());
+                protectedTypes.put(entity.type(), binding);
             }
             if (table.getTableName().contains(WindConstants.DOT) || table.getSchema() != null && !table.getSchema().isBlank()) {
                 if (strict) {
@@ -166,7 +168,7 @@ final class SelectIsolationRewriter {
             }
         }
         tables = Map.copyOf(registered);
-        protectedEntities = Set.copyOf(protectedTypes);
+        protectedEntities = Map.copyOf(protectedTypes);
         for (Class<?> publicEntity : publicEntities) {
             if (!entities.contains(publicEntity)) {
                 throw new IllegalStateException("Public entity has no mapper in this SqlSessionFactory: " + publicEntity.getName());
@@ -190,8 +192,7 @@ final class SelectIsolationRewriter {
                 continue;
             }
             applicable.add(strategy);
-            Object signature = strategy instanceof FieldDataIsolationStrategy fields ? fields.mappingSignature(entity) : entity;
-            signatures.add(List.of(strategy, signature));
+            signatures.add(List.of(strategy, strategy.mappingSignature(entity)));
         }
         return new TableBinding(entity, List.copyOf(applicable), List.copyOf(signatures));
     }
@@ -216,37 +217,65 @@ final class SelectIsolationRewriter {
 
     void validateRequiredEntities(Class<?>... requiredEntities) {
         for (Class<?> required : requiredEntities) {
-            if (!protectedEntities.contains(required)) {
+            if (!protectedEntities.containsKey(required)) {
                 throw new IllegalStateException("Required entity has no protected mapper in this SqlSessionFactory: " + required.getName());
+            }
+        }
+    }
+
+    void validateRequiredEntities(DataIsolationStrategy requiredStrategy, Class<?>... requiredEntities) {
+        for (Class<?> required : requiredEntities) {
+            TableBinding binding = protectedEntities.get(required);
+            if (binding == null || binding.strategies().stream().noneMatch(strategy -> strategy == requiredStrategy)) {
+                throw new IllegalStateException("Required entity is not protected by the specified isolation strategy: " + required.getName());
             }
         }
     }
 
     BoundSql rewrite(MappedStatement statement, BoundSql original) {
         Map<Class<?>, List<Function<QueryContext, Condition>>> additionalConditions =
-                DataIsolationQueryInterceptor.additionalConditions(original.getParameterObject());
-        String sqlText = original.getSql();
-        if (additionalConditions.isEmpty() && sqlText.equals(unisolatedStatements.get(statement.getId()))) {
-            logRewriteStatus(statement, "Read isolation skipped: statement={}, reason={}", "cached-unmanaged-query");
-            return original;
+                FlexQueryIsolationConditions.additionalConditions(original.getParameterObject());
+        StatementSqlKey key = new StatementSqlKey(statement.getId(), original.getSql());
+        SingleTablePlan cached = plans.getIfPresent(key);
+        if (cached != null) {
+            if (cached.binding().strategies().isEmpty() && additionalConditions.isEmpty()) {
+                logRewriteStatus(statement, "Read isolation skipped: statement={}, reason={}", "cached-unmanaged-query");
+                return original;
+            }
+            validateTargets(statement, Set.of(cached.binding().entity().type()), additionalConditions.keySet());
+            BoundSql adapted = MybatisFlexReadParameters.adapt(statement, original);
+            if (adapted.getParameterMappings().size() == cached.originalParamCount()) {
+                return rewriteSingleTable(statement, adapted, cached, additionalConditions);
+            }
         }
+        return parseAndRewrite(statement, original, key, additionalConditions);
+    }
+
+    private BoundSql parseAndRewrite(MappedStatement statement, BoundSql original, StatementSqlKey key,
+                                     Map<Class<?>, List<Function<QueryContext, Condition>>> additionalConditions) {
         CCJSqlParser[] parser = new CCJSqlParser[1];
         Select select;
         try {
-            if (!(CCJSqlParserUtil.parse(sqlText, parserExecutor, configured -> parser[0] = configured) instanceof Select parsed)) {
+            if (!(CCJSqlParserUtil.parse(key.sql(), parserExecutor,
+                    configured -> parser[0] = configured.withDollarQuotedStringTags(true)) instanceof Select parsed)) {
                 throw new IllegalStateException("Read isolation requires a SELECT statement: " + statement.getId());
             }
             select = parsed;
-        } catch (JSQLParserException | RejectedExecutionException exception) {
-            throw new IllegalStateException("Cannot parse query for read isolation: " + statement.getId(), exception);
+            validateSqlTokens(statement, parser[0]);
+        } catch (JSQLParserException | TokenMgrException | RejectedExecutionException exception) {
+            throw new IllegalStateException("Cannot parse query for read isolation: " + statement.getId(), controlCause(exception));
         }
-        Node root = parser[0].getASTRoot();
-        validateSqlTokens(statement, parser[0]);
-        QueryShape shape = new QueryShape(root);
+        QueryShape shape = new QueryShape(parser[0].getASTRoot());
         validateQueryAccess(statement, select, shape);
         if (!hasIsolatedTable(shape) && additionalConditions.isEmpty()) {
             logRewriteStatus(statement, "Read isolation skipped: statement={}, reason={}", "no-matching-strategy");
-            cacheUnisolatedQuery(statement, original, select, shape);
+            if (!shape.nested && select instanceof PlainSelect query && supportsPlainQuery(query)
+                    && query.getFromItem() instanceof Table table) {
+                TableBinding binding = tables.get(simpleName(table.getName()));
+                if (binding != null && binding.strategies().isEmpty()) {
+                    cachePlan(key, query, table, binding);
+                }
+            }
             return original;
         }
 
@@ -256,10 +285,17 @@ final class SelectIsolationRewriter {
             Table table = (Table) leaf.getFromItem();
             leafEntities.add(tables.get(simpleName(table.getName())).entity().type());
         }
-        if (!leafEntities.containsAll(additionalConditions.keySet())) {
-            throw new IllegalArgumentException("Query isolation condition targets an entity absent from root queries: " + statement.getId());
-        }
+        validateTargets(statement, leafEntities, additionalConditions.keySet());
         BoundSql adapted = MybatisFlexReadParameters.adapt(statement, original);
+        if (!shape.nested && select instanceof PlainSelect query && query.getFromItem() instanceof Table table) {
+            TableBinding binding = tables.get(simpleName(table.getName()));
+            SingleTablePlan plan = SingleTablePlan.create(query, table, binding);
+            if (plan != null && adapted.getParameterMappings().size() == plan.originalParamCount()) {
+                BoundSql result = rewriteSingleTable(statement, adapted, plan, additionalConditions);
+                plans.put(key, plan);
+                return result;
+            }
+        }
         ParameterBindings parameters = new ParameterBindings(statement, adapted);
         boolean changed = false;
         for (PlainSelect leaf : leaves) {
@@ -273,8 +309,25 @@ final class SelectIsolationRewriter {
         }
 
         BoundSql result = parameters.render(select);
-        logRewrittenQuery(statement, leaves, result);
+        logRewrittenQuery(statement, leaves.size(), result);
         return result;
+    }
+
+    // 解析器异常可能包含 SQL 原文，仅保留调用方需要处理的执行控制类型。
+    private static @Nullable Throwable controlCause(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+                return new InterruptedException();
+            }
+            if (cause instanceof TimeoutException) {
+                return new TimeoutException();
+            }
+            if (cause instanceof RejectedExecutionException) {
+                return new RejectedExecutionException();
+            }
+        }
+        return null;
     }
 
     private void logRewriteStatus(MappedStatement statement, String message, String reason) {
@@ -285,11 +338,11 @@ final class SelectIsolationRewriter {
         }
     }
 
-    private void logRewrittenQuery(MappedStatement statement, List<PlainSelect> leaves, BoundSql result) {
+    private void logRewrittenQuery(MappedStatement statement, int leafCount, BoundSql result) {
         try {
             if (log.isTraceEnabled()) {
                 log.trace("Read isolation rewritten: statement={}, leafCount={}, parameterCount={}",
-                        statement.getId(), leaves.size(), result.getParameterMappings().size());
+                        statement.getId(), leafCount, result.getParameterMappings().size());
             }
         } catch (RuntimeException ignored) {
             // 参数和 SQL 已完成绑定，展示失败不回退或中止查询。
@@ -329,17 +382,38 @@ final class SelectIsolationRewriter {
                 .map(tables::get).anyMatch(binding -> binding != null && !binding.strategies().isEmpty());
     }
 
-    private void cacheUnisolatedQuery(MappedStatement statement, BoundSql original, Select select, QueryShape shape) {
-        if (shape.nested || !(select instanceof PlainSelect query) || !(query.getFromItem() instanceof Table table)) {
-            return;
+    private void cachePlan(StatementSqlKey key, PlainSelect query, Table table, TableBinding binding) {
+        SingleTablePlan plan = SingleTablePlan.create(query, table, binding);
+        if (plan != null) {
+            plans.put(key, plan);
         }
-        if (query.getJoins() != null && !query.getJoins().isEmpty()) {
-            return;
+    }
+
+    private static int weighPlan(StatementSqlKey key, SingleTablePlan plan) {
+        long indices = (long) plan.beforeWhereParamIndices().length + plan.afterWhereParamIndices().length;
+        long weight = 64L + key.statementId().length() + key.sql().length()
+                + plan.sqlPrefix().length() + plan.sqlSuffix().length() + indices * Integer.BYTES;
+        return (int) Math.min(Integer.MAX_VALUE, weight);
+    }
+
+    private void validateTargets(MappedStatement statement, Set<Class<?>> entities, Set<Class<?>> targets) {
+        if (!entities.containsAll(targets)) {
+            throw new IllegalArgumentException("Query isolation condition targets an entity absent from root queries: " + statement.getId());
         }
-        TableBinding binding = tables.get(simpleName(table.getName()));
-        if (binding != null && binding.strategies().isEmpty()) {
-            unisolatedStatements.put(statement.getId(), original.getSql());
+    }
+
+    private BoundSql rewriteSingleTable(MappedStatement statement, BoundSql adapted, SingleTablePlan plan,
+                                        Map<Class<?>, List<Function<QueryContext, Condition>>> additionalConditions) {
+        ParameterBindings parameters = new ParameterBindings(statement, adapted);
+        QueryContext context = new QueryContext(statement.getId(), plan.tableFullName(), plan.qualifier(), plan.binding().entity());
+        Expression condition = resolveConditions(statement, plan.binding(), context, parameters, additionalConditions);
+        if (condition == null) {
+            logRewriteStatus(statement, "Read isolation unchanged: statement={}, reason={}", "no-added-condition");
+            return adapted;
         }
+        BoundSql result = parameters.render(plan, condition);
+        logRewrittenQuery(statement, 1, result);
+        return result;
     }
 
     private List<PlainSelect> collectValidatedLeaves(MappedStatement statement, Select select, QueryShape shape) {
@@ -350,7 +424,11 @@ final class SelectIsolationRewriter {
         Set<ParenthesedSelect> allowed = new HashSet<>();
         collectQueryLeaves(statement, select, false, leaves, allowed);
         for (PlainSelect leaf : leaves) {
-            allowed.addAll(validateExistsSubqueries(statement, leaf));
+            if (leaf.getWhere() != null) {
+                Table outer = (Table) leaf.getFromItem();
+                String outerName = simpleName(outer.getAlias() == null ? outer.getName() : outer.getAlias().getName());
+                collectPositiveExists(statement, leaf.getWhere(), outerName, allowed);
+            }
         }
         // 原始解析树中的每个子查询都必须属于结构包装或已验证的 EXISTS。
         if (!allowed.equals(shape.subqueries)) {
@@ -381,7 +459,9 @@ final class SelectIsolationRewriter {
         if (!(select instanceof PlainSelect query)) {
             throw unsupported(statement);
         }
-        validatePlainQuery(statement, query);
+        if (!supportsPlainQuery(query)) {
+            throw unsupported(statement);
+        }
         if (query.getFromItem() instanceof ParenthesedSelect source) {
             if (source.getAlias() == null) {
                 throw unsupported(statement);
@@ -425,19 +505,17 @@ final class SelectIsolationRewriter {
         }
     }
 
-    private void validatePlainQuery(MappedStatement statement, PlainSelect query) {
+    private boolean supportsPlainQuery(PlainSelect query) {
         if (query.getJoins() != null && !query.getJoins().isEmpty()) {
-            throw unsupported(statement);
+            return false;
         }
         if (query.getIntoTables() != null || query.getTop() != null || query.getSkip() != null || query.getFirst() != null) {
-            throw unsupported(statement);
+            return false;
         }
         if (query.getFetch() != null || query.getOracleHierarchical() != null || query.getKsqlWindow() != null || hasUnsupportedClauses(query)) {
-            throw unsupported(statement);
+            return false;
         }
-        if (query.getDistinct() != null && query.getDistinct().getOnSelectItems() != null) {
-            throw unsupported(statement);
-        }
+        return query.getDistinct() == null || query.getDistinct().getOnSelectItems() == null;
     }
 
     private boolean isolateLeaf(MappedStatement statement, PlainSelect query, ParameterBindings parameters,
@@ -446,6 +524,24 @@ final class SelectIsolationRewriter {
         TableBinding binding = tables.get(simpleName(table.getName()));
         String qualifier = table.getAlias() == null ? table.getFullyQualifiedName() : table.getAlias().getName();
         QueryContext context = new QueryContext(statement.getId(), table.getFullyQualifiedName(), qualifier, binding.entity());
+        Expression condition = resolveConditions(statement, binding, context, parameters, additionalConditions);
+        if (condition == null) {
+            return false;
+        }
+        query.setWhere(appendCondition(query.getWhere(), condition));
+        return true;
+    }
+
+    private static Expression appendCondition(@Nullable Expression where, Expression condition) {
+        if (where == null) {
+            return condition;
+        }
+        return new AndExpression(new ParenthesedExpressionList<>(where), new ParenthesedExpressionList<>(condition));
+    }
+
+    private @Nullable Expression resolveConditions(MappedStatement statement, TableBinding binding, QueryContext context,
+                                                    ParameterBindings parameters,
+                                                    Map<Class<?>, List<Function<QueryContext, Condition>>> additionalConditions) {
         Expression condition = null;
         for (DataIsolationStrategy strategy : binding.strategies()) {
             logResolvingStrategy(statement, binding, strategy);
@@ -462,14 +558,7 @@ final class SelectIsolationRewriter {
             Expression grouped = new ParenthesedExpressionList<>(predicate);
             condition = condition == null ? grouped : new AndExpression(condition, grouped);
         }
-        if (condition == null) {
-            return false;
-        }
-        if (query.getWhere() != null) {
-            condition = new AndExpression(new ParenthesedExpressionList<>(query.getWhere()), new ParenthesedExpressionList<>(condition));
-        }
-        query.setWhere(condition);
-        return true;
+        return condition;
     }
 
     private Expression createIsolationPredicate(MappedStatement statement, Condition condition, ParameterBindings parameters,
@@ -477,11 +566,12 @@ final class SelectIsolationRewriter {
         Expression expression;
         CCJSqlParser[] parsed = new CCJSqlParser[1];
         try {
-            expression = CCJSqlParserUtil.parseCondExpression(condition.sql(), false, parser -> parsed[0] = parser);
-        } catch (JSQLParserException exception) {
-            throw new IllegalArgumentException("Cannot parse isolation condition", exception);
+            expression = CCJSqlParserUtil.parseCondExpression(condition.sql(), false,
+                    parser -> parsed[0] = parser.withDollarQuotedStringTags(true));
+            validateSqlTokens(statement, parsed[0]);
+        } catch (JSQLParserException | TokenMgrException exception) {
+            throw new IllegalArgumentException("Cannot parse isolation condition", controlCause(exception));
         }
-        validateSqlTokens(statement, parsed[0]);
         QueryShape shape = new QueryShape(parsed[0].getASTRoot());
         List<RelationIsolationPredicate.Relation> relations = List.of();
         if (shape.nested || !shape.tableNames.isEmpty()) {
@@ -528,53 +618,40 @@ final class SelectIsolationRewriter {
     }
 
     /**
-     * 解析是 CPU 工作，按可用处理器限制并发；256 项队列吸收短时突发，满载时明确拒绝。
+     * 解析是 CPU 工作，按可用处理器限制并发。等待队列容纳 2048 项，满载时明确拒绝。
      * 池随模块共享，不随 Mapper 刷新重建；守护线程不继承请求上下文，闲置一分钟后回收。
      * 语法解析使用原生执行器，不附加业务请求的 TaskDecorator。
      */
     private static ExecutorService createParserExecutor() {
-        int workers = Math.max(1, Runtime.getRuntime().availableProcessors());
-        ThreadPoolExecutor executor = (ThreadPoolExecutor) ExecutorServiceUtils.named(THREAD_NAME_PREFIX)
-                .corePoolSize(workers < 4 ? 1 : workers / 2)
-                .maximumPoolSize(workers <= 2 ? 4 : workers)
-                .keepAlive(Duration.ofMinutes(1))
-                .workQueue(new ArrayBlockingQueue<>(256))
-                .threadFactory(Thread.ofPlatform().daemon(true).inheritInheritableThreadLocals(false).name(THREAD_NAME_PREFIX, 0).factory())
-                .rejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy())
-                .nativeBuild();
+        int poolSize = Math.max(4, Runtime.getRuntime().availableProcessors());
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(poolSize, poolSize, 1, TimeUnit.MINUTES,
+                new ArrayBlockingQueue<>(2048),
+                Thread.ofPlatform().daemon(true).inheritInheritableThreadLocals(false).name(THREAD_NAME_PREFIX, 0).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
         executor.allowCoreThreadTimeOut(true);
         return executor;
     }
 
-    private Set<ParenthesedSelect> validateExistsSubqueries(MappedStatement statement, PlainSelect query) {
-        if (query.getWhere() == null) {
-            return Set.of();
+    // 只沿保持正向语义的布尔分支收集。其他位置的子查询由完整解析树比对统一拒绝。
+    private void collectPositiveExists(MappedStatement statement, Expression expression, String outerName,
+                                       Set<ParenthesedSelect> allowed) {
+        if (expression instanceof ParenthesedExpressionList<?> group && group.size() == 1) {
+            collectPositiveExists(statement, group.getFirst(), outerName, allowed);
+        } else if (expression instanceof AndExpression and) {
+            collectPositiveExists(statement, and.getLeftExpression(), outerName, allowed);
+            collectPositiveExists(statement, and.getRightExpression(), outerName, allowed);
+        } else if (expression instanceof OrExpression or) {
+            collectPositiveExists(statement, or.getLeftExpression(), outerName, allowed);
+            collectPositiveExists(statement, or.getRightExpression(), outerName, allowed);
+        } else if (expression instanceof IsBooleanExpression test && test.isTrue() != test.isNot()) {
+            collectPositiveExists(statement, test.getLeftExpression(), outerName, allowed);
+        } else if (expression instanceof ExistsExpression exists && !exists.isNot()) {
+            allowed.add(validateExistsSubquery(statement, exists, outerName));
         }
-        Table outer = (Table) query.getFromItem();
-        String outerName = simpleName(outer.getAlias() == null ? outer.getName() : outer.getAlias().getName());
-        Set<ParenthesedSelect> allowed = new HashSet<>();
-        boolean[] hasNot = {false};
-        query.getWhere().accept(new ExpressionVisitorAdapter<Void>() {
-            @Override
-            public <S> Void visit(NotExpression expression, S context) {
-                hasNot[0] = true;
-                return super.visit(expression, context);
-            }
-
-            @Override
-            public <S> Void visit(ExistsExpression expression, S context) {
-                allowed.add(validateExistsSubquery(statement, expression, outerName));
-                return null;
-            }
-        });
-        if (hasNot[0] && !allowed.isEmpty()) {
-            throw unsupported(statement);
-        }
-        return allowed;
     }
 
     private ParenthesedSelect validateExistsSubquery(MappedStatement statement, ExistsExpression expression, String outerName) {
-        if (expression.isNot() || !(expression.getRightExpression() instanceof ParenthesedSelect subquery)
+        if (!(expression.getRightExpression() instanceof ParenthesedSelect subquery)
                 || !(subquery.getSelect() instanceof PlainSelect inner) || !(inner.getFromItem() instanceof Table table)) {
             throw unsupported(statement);
         }
@@ -676,12 +753,20 @@ final class SelectIsolationRewriter {
                 && parser.getNextToken().kind != CCJSqlParserConstants.EOF) {
             throw new IllegalStateException("Unsupported SQL statement tail: " + statement.getId());
         }
-        for (Token token = parser.getASTRoot().jjtGetFirstToken(); token != null; token = token.next) {
+        Token twoBack = null;
+        Token previous = null;
+        for (Token token = parser.getASTRoot().jjtGetFirstToken(); token != null;
+             twoBack = previous, previous = token, token = token.next) {
             for (Token comment = token.specialToken; comment != null; comment = comment.specialToken) {
                 validateSqlComment(statement, comment.image);
             }
-            if (token.kind == CCJSqlParserConstants.S_CHAR_LITERAL || token.kind == CCJSqlParserConstants.S_QUOTED_IDENTIFIER) {
-                validateQuotedToken(statement, token.image);
+            boolean unicodeEscape = token.kind == CCJSqlParserConstants.S_IDENTIFIER && "UESCAPE".equalsIgnoreCase(token.image)
+                    && previous != null && isQuotedToken(previous);
+            if (token.kind == CCJSqlParserConstants.S_DOLLAR_QUOTED_STRING || unicodeEscape) {
+                throw new IllegalStateException("Unsupported SQL quoted literal: " + statement.getId());
+            }
+            if (isQuotedToken(token)) {
+                validateQuotedToken(statement, twoBack, previous, token);
                 continue;
             }
             // 默认词法配置把 # 当操作符或标识符，MySQL 却会从此处忽略行尾，可能吞掉追加条件。
@@ -694,26 +779,62 @@ final class SelectIsolationRewriter {
         }
     }
 
+    private boolean isQuotedToken(Token token) {
+        return token.kind == CCJSqlParserConstants.S_CHAR_LITERAL || token.kind == CCJSqlParserConstants.S_QUOTED_IDENTIFIER;
+    }
+
     /**
      * 不按数据库 SQL mode 猜测反斜杠是否转义引号；标准双写引号不受影响。
      */
-    private void validateQuotedToken(MappedStatement statement, String text) {
-        char delimiter = text.charAt(text.length() - 1);
-        if (delimiter != '\'' && delimiter != '"') {
-            return;
+    private void validateQuotedToken(MappedStatement statement, @Nullable Token twoBack, @Nullable Token previous, Token token) {
+        String text = token.image;
+        int last = text.length() - 1;
+        if (last < 1 || hasLiteralPrefix(twoBack, previous, token)) {
+            throw new IllegalStateException("Unsupported SQL quoted literal: " + statement.getId());
+        }
+        char delimiter = text.charAt(0);
+        boolean allowed = token.kind == CCJSqlParserConstants.S_CHAR_LITERAL
+                ? delimiter == '\'' : delimiter == '`' || delimiter == '"';
+        if (!allowed || text.charAt(last) != delimiter) {
+            throw new IllegalStateException("Unsupported SQL quoted literal: " + statement.getId());
         }
         int backslashes = 0;
-        for (int i = 0; i < text.length(); i++) {
+        for (int i = 1; i <= last; i++) {
             char current = text.charAt(i);
             if (current == '\\') {
                 backslashes++;
                 continue;
             }
-            if (current == delimiter && backslashes % 2 != 0) {
-                throw new IllegalStateException("Unsupported SQL quoted literal: " + statement.getId());
+            if (current == delimiter) {
+                if (backslashes % 2 != 0) {
+                    throw new IllegalStateException("Unsupported SQL quoted literal: " + statement.getId());
+                }
+                if (i < last) {
+                    if (i + 1 == last || text.charAt(i + 1) != delimiter) {
+                        throw new IllegalStateException("Unsupported SQL quoted literal: " + statement.getId());
+                    }
+                    i++;
+                }
             }
             backslashes = 0;
         }
+    }
+
+    private boolean hasLiteralPrefix(@Nullable Token twoBack, @Nullable Token previous, Token token) {
+        if (previous == null || !adjacent(previous, token)) {
+            return false;
+        }
+        return switch (previous.kind) {
+            case CCJSqlParserConstants.S_IDENTIFIER, CCJSqlParserConstants.S_LONG, CCJSqlParserConstants.S_DOUBLE -> true;
+            // 十六进制 token 可能包含尾部空白，此时引号与数值并不相邻。
+            case CCJSqlParserConstants.S_HEX -> !Character.isWhitespace(previous.image.codePointBefore(previous.image.length()));
+            default -> "&".equals(previous.image) && twoBack != null && twoBack.kind == CCJSqlParserConstants.S_IDENTIFIER
+                    && "u".equalsIgnoreCase(twoBack.image) && adjacent(twoBack, previous);
+        };
+    }
+
+    private boolean adjacent(Token left, Token right) {
+        return left.endLine == right.beginLine && left.endColumn + 1 == right.beginColumn;
     }
 
     private void validateSqlComment(MappedStatement statement, String comment) {
@@ -765,6 +886,70 @@ final class SelectIsolationRewriter {
     private record TableBinding(EntityMetadata entity, List<DataIsolationStrategy> strategies, List<Object> signatures) {
     }
 
+    private record StatementSqlKey(String statementId, String sql) {
+    }
+
+    /**
+     * 只保存静态表绑定、文本和原参数位置。数组由本次反解析独占创建，发布后只读。
+     */
+    private record SingleTablePlan(TableBinding binding, String tableFullName, String qualifier,
+                                   String sqlPrefix, String sqlSuffix, int originalParamCount,
+                                   int[] beforeWhereParamIndices, int[] afterWhereParamIndices) {
+
+        private static @Nullable SingleTablePlan create(PlainSelect query, Table table, TableBinding binding) {
+            Expression where = query.getWhere();
+            PlanDeParser renderer = new PlanDeParser();
+            query.setWhere(appendCondition(where, renderer.marker));
+            try {
+                query.accept(renderer.getSelectVisitor(), null);
+            } finally {
+                query.setWhere(where);
+            }
+            if (!renderer.complete()) {
+                return null;
+            }
+            String fullName = table.getFullyQualifiedName();
+            String qualifier = table.getAlias() == null ? fullName : table.getAlias().getName();
+            StringBuilder sql = renderer.getBuilder();
+            return new SingleTablePlan(binding, fullName, qualifier,
+                    sql.substring(0, renderer.split), sql.substring(renderer.split),
+                    renderer.before.size() + renderer.after.size(), renderer.before.stream().mapToInt(Integer::intValue).toArray(),
+                    renderer.after.stream().mapToInt(Integer::intValue).toArray());
+        }
+    }
+
+    // 以节点身份定位插入点，避免在原 SQL 文本或字面量中查找哨兵字符串。
+    private static final class PlanDeParser extends ExpressionDeParser {
+
+        private final JdbcParameter marker = new JdbcParameter();
+        private final List<Integer> before = new ArrayList<>();
+        private final List<Integer> after = new ArrayList<>();
+        private int split = -1;
+
+        private PlanDeParser() {
+            super(null, new StringBuilder());
+            setSelectVisitor(new SelectDeParser(this, getBuilder()));
+        }
+
+        @Override
+        public <S> StringBuilder visit(JdbcParameter parameter, S context) {
+            if (parameter == marker) {
+                split = getBuilder().length();
+                return getBuilder();
+            }
+            List<Integer> indices = split < 0 ? before : after;
+            indices.add(parameter.getIndex() - 1);
+            return getBuilder().append('?');
+        }
+
+        private boolean complete() {
+            int count = before.size() + after.size();
+            Set<Integer> indices = new HashSet<>(before);
+            indices.addAll(after);
+            return split >= 0 && indices.size() == count && indices.stream().allMatch(index -> index >= 0 && index < count);
+        }
+    }
+
     /**
      * 单次改写的参数身份与输出顺序；原参数映射保留，新增值只进入附加参数。
      *
@@ -782,6 +967,8 @@ final class SelectIsolationRewriter {
         private final Map<String, Object> additional;
 
         private final Set<String> reservedProperties;
+
+        private @Nullable Map<HandlerKey, TypeHandler<?>> handlers;
 
         private ParameterBindings(MappedStatement statement, BoundSql original) {
             this.statement = statement;
@@ -802,11 +989,34 @@ final class SelectIsolationRewriter {
                 while (additional.containsKey(name) || reservedProperties.contains(name)) {
                     name += "Value";
                 }
-                additional.put(name, value);
-                Class<?> javaType = value == null ? Object.class : value.getClass();
-                bindings.add(new ParameterMapping.Builder(statement.getConfiguration(), name, javaType).build());
+                Configuration configuration = statement.getConfiguration();
+                if (value instanceof TypedValue typed) {
+                    additional.put(name, typed.value());
+                    bindings.add(new ParameterMapping.Builder(configuration, name, typed.javaType())
+                            .typeHandler(handlerFor(typed)).jdbcType(typed.jdbcType()).build());
+                } else {
+                    additional.put(name, value);
+                    Class<?> javaType = value == null ? Object.class : value.getClass();
+                    bindings.add(new ParameterMapping.Builder(configuration, name, javaType).build());
+                }
                 placeholders.get(i).setIndex(bindings.size());
             }
+        }
+
+        // 优先使用当前工厂登记的实例。临时创建的处理器只在同一次改写中复用。
+        private TypeHandler<?> handlerFor(TypedValue typed) {
+            if (handlers == null) {
+                handlers = new HashMap<>();
+            }
+            HandlerKey key = new HandlerKey(typed.javaType(), typed.typeHandler());
+            return handlers.computeIfAbsent(key, type -> {
+                TypeHandlerRegistry registry = statement.getConfiguration().getTypeHandlerRegistry();
+                TypeHandler<?> registered = registry.getMappingTypeHandler(type.handler());
+                return registered != null ? registered : registry.getInstance(type.javaType(), type.handler());
+            });
+        }
+
+        private record HandlerKey(Class<?> javaType, Class<? extends TypeHandler<?>> handler) {
         }
 
         /**
@@ -840,19 +1050,41 @@ final class SelectIsolationRewriter {
 
         private BoundSql render(Select select) {
             StringBuilder sql = new StringBuilder();
-            List<ParameterMapping> ordered = new ArrayList<>();
+            List<ParameterMapping> ordered = new ArrayList<>(bindings.size());
+            ExpressionDeParser expressions = bindingDeParser(sql, ordered);
+            select.accept(expressions.getSelectVisitor(), null);
+            return boundSql(sql, ordered);
+        }
+
+        private BoundSql render(SingleTablePlan plan, Expression condition) {
+            StringBuilder sql = new StringBuilder(plan.sqlPrefix());
+            List<ParameterMapping> ordered = new ArrayList<>(bindings.size());
+            for (int index : plan.beforeWhereParamIndices()) {
+                ordered.add(bindings.get(index));
+            }
+            // 关系内表约束可能穿插在策略参数中，仍须按最终谓词的输出顺序取绑定。
+            condition.accept(bindingDeParser(sql, ordered));
+            sql.append(plan.sqlSuffix());
+            for (int index : plan.afterWhereParamIndices()) {
+                ordered.add(bindings.get(index));
+            }
+            return boundSql(sql, ordered);
+        }
+
+        private ExpressionDeParser bindingDeParser(StringBuilder sql, List<ParameterMapping> ordered) {
             Set<Integer> visited = new HashSet<>();
-            ExpressionDeParser expressions = new ExpressionDeParser() {
+            ExpressionDeParser expressions = new ExpressionDeParser(null, sql) {
                 @Override
                 public <S> StringBuilder visit(JdbcParameter parameter, S context) {
                     appendBinding(parameter, ordered, visited);
                     return getBuilder().append('?');
                 }
             };
-            SelectDeParser selections = new SelectDeParser(expressions, sql);
-            expressions.setBuilder(sql);
-            expressions.setSelectVisitor(selections);
-            select.accept(selections);
+            expressions.setSelectVisitor(new SelectDeParser(expressions, sql));
+            return expressions;
+        }
+
+        private BoundSql boundSql(StringBuilder sql, List<ParameterMapping> ordered) {
             if (ordered.size() != bindings.size()) {
                 throw new IllegalStateException("Unsupported parameter placement in isolation query: " + statement.getId());
             }

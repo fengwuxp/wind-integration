@@ -9,16 +9,19 @@ import com.mybatisflex.core.datasource.FlexDataSource;
 import com.mybatisflex.core.mybatis.FlexConfiguration;
 import com.mybatisflex.core.mybatis.FlexSqlSessionFactoryBuilder;
 import com.mybatisflex.core.query.QueryWrapper;
+import com.mybatisflex.core.query.SelectQueryColumn;
 import com.mybatisflex.core.paginate.Page;
 import com.mybatisflex.core.query.QueryColumn;
 import com.wind.integration.core.context.DataIsolationQueryIgnoreHolder;
 import com.wind.integration.core.model.TenantIsolationObject;
 import com.wind.mybatis.isolation.DataIsolationScope;
 import com.wind.mybatis.isolation.DataIsolationStrategy.Condition;
+import com.wind.mybatis.isolation.DataIsolationStrategy.EntityMetadata;
 import com.wind.mybatis.isolation.DataIsolationStrategy.FieldRule;
+import com.wind.mybatis.isolation.DataIsolationStrategy.QueryContext;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy.ConditionGroup;
-import com.wind.mybatis.isolation.FieldDataIsolationStrategy.EntityRules;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.EntityGroupRule;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy.FieldCondition;
 import lombok.Getter;
 import lombok.Setter;
@@ -36,7 +39,9 @@ import org.junit.jupiter.api.Test;
 
 import javax.sql.DataSource;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -44,7 +49,10 @@ import java.util.function.Supplier;
 
 import static com.wind.integration.core.enums.DataIsolationDimensions.TENANT;
 import static com.mybatisflex.core.query.QueryMethods.distinct;
+import static com.mybatisflex.core.query.QueryMethods.exists;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -160,6 +168,66 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
     }
 
     @Test
+    void testFieldConditionDistinguishesEmptyValuesFromNonNullMatch() {
+        QueryContext context = new QueryContext("record.ids", "grouped_record", "d",
+                new EntityMetadata(Record.class, Map.of("owner", "owner_key")));
+        FieldCondition empty = values("owner");
+        FieldCondition present = FieldCondition.isNotNull("owner");
+        assertEquals(values("owner"), empty);
+        assertEquals(values("owner").hashCode(), empty.hashCode());
+        assertNotEquals(empty, present);
+        assertEquals("owner", present.property());
+        assertEquals(List.of(), present.values());
+        assertEquals(Condition.of("1 = 0"), empty.toCondition(context));
+        assertEquals(Condition.of("d.owner_key IS NOT NULL"), present.toCondition(context));
+        assertEquals(Condition.of("d.owner_key IN (?, ?)", "bob", "alice"), values("owner", "bob", "alice").toCondition(context));
+    }
+
+    @Test
+    void testUnrestrictedGroupAndEmptyUnionHaveOppositeMeanings() {
+        QueryContext context = new QueryContext("record.ids", "grouped_record", "d",
+                new EntityMetadata(Record.class, Map.of("id", "id")));
+        Set<String> properties = Set.of("id");
+        ConditionGroup unrestricted = ConditionGroup.unrestricted();
+        assertTrue(unrestricted.isUnrestricted());
+        assertFalse(group(values("id")).isUnrestricted());
+        assertFalse(new ConditionGroup(List.of(), List.of(query -> Condition.of("1 = 0"))).isUnrestricted());
+        assertEquals(Condition.of("1 = 1"), unrestricted.toCondition(context, properties));
+        assertEquals(Condition.of("1 = 0"), ConditionGroup.anyOf(context, properties, List.of()));
+    }
+
+    @Test
+    void testUnrestrictedSkipsOnlyResolvedPredicateAfterSiblingValidation() {
+        QueryContext context = new QueryContext("record.ids", "grouped_record", "d",
+                new EntityMetadata(Record.class, Map.of("id", "id")));
+        Set<String> properties = Set.of("id");
+        EntityGroupRule groupRule = new EntityGroupRule(Record.class, properties, () -> groups);
+        FieldDataIsolationStrategy original = FieldDataIsolationStrategy.grouped(List.of(groupRule));
+        FieldDataIsolationStrategy fields = original.withOrder(10);
+        assertEquals(0, original.getOrder());
+        assertEquals(10, fields.getOrder());
+        groups = List.of(ConditionGroup.unrestricted());
+        assertEquals(Condition.of("((1 = 1))"), ConditionGroup.anyOf(context, properties, groups));
+        assertEquals(List.of(), fields.resolve(context));
+
+        groups = List.of(group(values("id", 1L)), ConditionGroup.unrestricted());
+        assertEquals(List.of(), fields.resolve(context));
+        groups = List.of(ConditionGroup.unrestricted(), group(values("unknown", 1L)));
+        assertThrows(IllegalArgumentException.class, () -> fields.resolve(context));
+    }
+
+    @Test
+    void testGroupedFieldInLimitEvenWithUnrestrictedSibling() {
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            groups = List.of(group(FieldCondition.ofValues("id", Collections.nCopies(1000, 1L))));
+            assertEquals(List.of(1L), mapper.ids());
+            groups = List.of(ConditionGroup.unrestricted(), group(FieldCondition.ofValues("id", Collections.nCopies(1001, 1L))));
+            assertRejected(mapper::ids, "Isolation IN clause exceeds maximum parameter limit (1000): id");
+        }
+    }
+
+    @Test
     void testUnrestrictedOrEmptyBranchCannotHideUnknownFieldsAndSourceFailures() {
         try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
             RecordMapper mapper = session.getMapper(RecordMapper.class);
@@ -182,13 +250,13 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
             return Condition.of("EXISTS (SELECT 1 FROM grouped_link " + alias + " WHERE " + alias + ".root_id = "
                     + query.column("id") + " AND " + alias + ".tenant_id = ? AND " + alias + ".group_id = ?)", 10L, 200L);
         })));
-        EntityRules linkRules = new EntityRules(Link.class, Set.of("id"), () -> {
+        EntityGroupRule linkRule = new EntityGroupRule(Link.class, Set.of("id"), () -> {
             throw new IllegalStateException("inner resource groups must not be evaluated");
         });
         List<FieldRule> base = new ArrayList<>(baseRules());
         base.add(new FieldRule(Link.class, "tenantId", () -> DataIsolationScope.of(10L)));
         FieldDataIsolationStrategy strategy = FieldDataIsolationStrategy.grouped(base,
-                List.of(new EntityRules(Record.class, PROPERTIES, () -> groups), linkRules));
+                List.of(new EntityGroupRule(Record.class, PROPERTIES, () -> groups), linkRule));
         try (SqlSession session = factory(strategy, LinkMapper.class).openSession()) {
             RecordMapper mapper = session.getMapper(RecordMapper.class);
             assertEquals(List.of(2L), mapper.ids());
@@ -213,9 +281,9 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
         ConditionGroup allowed = new ConditionGroup(List.of(values("groupId", 100L)), List.of(query ->
                 Condition.of("NOT EXISTS (SELECT 1 FROM grouped_link l WHERE l.group_id = " + query.column("groupId")
                         + " AND l.tenant_id = " + query.column("tenantId") + ")")));
-        EntityRules rules = new EntityRules(Record.class, PROPERTIES, () -> List.of(allowed));
+        EntityGroupRule groupRule = new EntityGroupRule(Record.class, PROPERTIES, () -> List.of(allowed));
 
-        try (SqlSession session = factory(FieldDataIsolationStrategy.grouped(base, List.of(rules)), LinkMapper.class).openSession()) {
+        try (SqlSession session = factory(FieldDataIsolationStrategy.grouped(base, List.of(groupRule)), LinkMapper.class).openSession()) {
             RecordMapper mapper = session.getMapper(RecordMapper.class);
             assertEquals(List.of(5L), mapper.ids());
             assertEquals(1L, mapper.countRows());
@@ -252,9 +320,9 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
 
     @Test
     void testGroupedOnlyMappingsCannotHideSameTableEntityConflicts() {
-        EntityRules first = new EntityRules(Record.class, Set.of("id"), () -> List.of(group(values("id", 1L))));
-        EntityRules second = new EntityRules(OtherRecord.class, Set.of("id"), () -> List.of(group(values("id", 2L))));
-        FieldDataIsolationStrategy grouped = FieldDataIsolationStrategy.grouped(List.of(), List.of(first, second));
+        EntityGroupRule first = new EntityGroupRule(Record.class, Set.of("id"), () -> List.of(group(values("id", 1L))));
+        EntityGroupRule second = new EntityGroupRule(OtherRecord.class, Set.of("id"), () -> List.of(group(values("id", 2L))));
+        FieldDataIsolationStrategy grouped = FieldDataIsolationStrategy.grouped(List.of(first, second));
         try (SqlSession session = factory(grouped, OtherMapper.class).openSession()) {
             assertRejected(session.getMapper(RecordMapper.class)::ids, "Conflicting isolation mappings");
         }
@@ -266,8 +334,8 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
         SqlSessionFactory validFactory = factory(valid);
         DataIsolationQueryInterceptor validInterceptor = (DataIsolationQueryInterceptor) validFactory.getConfiguration().getInterceptors().getFirst();
         validInterceptor.validate(validFactory.getConfiguration(), Record.class);
-        FieldDataIsolationStrategy invalid = FieldDataIsolationStrategy.grouped(List.of(),
-                List.of(new EntityRules(Record.class, Set.of("missing"), List::of)));
+        FieldDataIsolationStrategy invalid = FieldDataIsolationStrategy.grouped(
+                List.of(new EntityGroupRule(Record.class, Set.of("missing"), List::of)));
         SqlSessionFactory invalidFactory = factory(invalid);
         DataIsolationQueryInterceptor invalidInterceptor = (DataIsolationQueryInterceptor) invalidFactory.getConfiguration().getInterceptors().getFirst();
         assertThrows(IllegalArgumentException.class, () -> invalidInterceptor.validate(invalidFactory.getConfiguration(), Record.class));
@@ -280,7 +348,7 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
     void testConditionComplementTreatsNullAsUnmatchedAndKeepsBaseRules() {
         ConditionGroup readonly = group(values("owner", "alice"));
         groups = List.of(new ConditionGroup(List.of(), List.of(query ->
-                FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, readonly).not())));
+                readonly.toCondition(query, PROPERTIES).not())));
         try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
             RecordMapper mapper = session.getMapper(RecordMapper.class);
             assertEquals(List.of(2L, 6L), mapper.ids());
@@ -296,9 +364,9 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
     @Test
     void testAndOrCompositionPreservesParameterOrderAndOriginalGroupMeaning() {
         groups = List.of(new ConditionGroup(List.of(), List.of(query -> {
-            Condition first = FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, group(values("id", 1L)));
-            Condition second = FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, group(values("groupId", "200")));
-            Condition readonly = FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, group(values("owner", "alice")));
+            Condition first = group(values("id", 1L)).toCondition(query, PROPERTIES);
+            Condition second = group(values("groupId", "200")).toCondition(query, PROPERTIES);
+            Condition readonly = group(values("owner", "alice")).toCondition(query, PROPERTIES);
             return first.or(second).and(readonly.not());
         })));
         try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
@@ -322,7 +390,7 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
     @Test
     void testCompiledGroupStillRejectsBadFieldsAndBrokenSourcesBeforeSql() {
         groups = List.of(new ConditionGroup(List.of(), List.of(query -> Condition.of("1 = 1").or(
-                FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, group(values("unknown", 1L)))))));
+                group(values("unknown", 1L)).toCondition(query, PROPERTIES)))));
         try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
             RecordMapper mapper = session.getMapper(RecordMapper.class);
             assertRejected(mapper::ids, "registered");
@@ -330,7 +398,7 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
                 ConditionGroup broken = new ConditionGroup(List.of(), List.of(target -> {
                     throw new IllegalStateException("write condition source unavailable");
                 }));
-                return Condition.of("1 = 1").or(FieldDataIsolationStrategy.compileGroup(query, PROPERTIES, broken));
+                return Condition.of("1 = 1").or(broken.toCondition(query, PROPERTIES));
             })));
             assertRejected(mapper::ids, "write condition source unavailable");
         }
@@ -345,8 +413,8 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
                 group(values("workspaceId", "100"), values("owner", "bob")),
                 group(values("workspaceId", "200"), values("owner", "alice")));
         QueryWrapper query = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create(), Record.class, context ->
-                FieldDataIsolationStrategy.compileGroup(context, Set.of("id"), targets)
-                        .and(FieldDataIsolationStrategy.compileGroups(context, PROPERTIES, granted)));
+                targets.toCondition(context, Set.of("id"))
+                        .and(ConditionGroup.anyOf(context, PROPERTIES, granted)));
         try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
             RecordMapper mapper = session.getMapper(RecordMapper.class);
             assertEquals(List.of(2L), mapper.selectListByQuery(query).stream().map(Record::getId).toList());
@@ -434,8 +502,8 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
         List<FieldRule> base = new ArrayList<>(baseRules());
         base.add(new FieldRule(Link.class, "tenantId", () -> DataIsolationScope.of(10L)));
         FieldDataIsolationStrategy fields = FieldDataIsolationStrategy.grouped(base,
-                List.of(new EntityRules(Record.class, PROPERTIES, () -> groups),
-                        new EntityRules(Link.class, Set.of("id"), () -> {
+                List.of(new EntityGroupRule(Record.class, PROPERTIES, () -> groups),
+                        new EntityGroupRule(Link.class, Set.of("id"), () -> {
                             throw new IllegalStateException("independent inner groups must not run");
                         })));
         try (SqlSession session = factory(fields, LinkMapper.class).openSession()) {
@@ -474,6 +542,26 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
     }
 
     @Test
+    void testCustomWrapperRejectsAttachedConditionsIncludingChildren() {
+        try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
+            RecordMapper mapper = session.getMapper(RecordMapper.class);
+            QueryWrapper plain = QueryWrapper.create();
+            assertEquals(List.of(1L, 4L), mapper.customIds(plain));
+
+            QueryWrapper filtered = DataIsolationQueryInterceptor.addCondition(QueryWrapper.create(), Record.class,
+                    context -> Condition.of("1 = 0"));
+            String reason = "Query isolation conditions must be bound via QueryWrapper or FlexConsts.QUERY";
+            assertRejected(() -> mapper.customIds(filtered), reason);
+            assertRejected(() -> mapper.customIds(QueryWrapper.create().unionAll(filtered)), reason);
+            assertRejected(() -> mapper.customIds(QueryWrapper.create().from(filtered)), reason);
+            assertRejected(() -> mapper.customIds(QueryWrapper.create().select(new SelectQueryColumn(filtered))), reason);
+            assertRejected(() -> mapper.customIds(QueryWrapper.create().join(Link.class).on(exists(filtered))), reason);
+            assertRejected(() -> mapper.mixedIds(plain, filtered), reason);
+            assertEquals(List.of(), mapper.mixedIds(filtered, plain));
+        }
+    }
+
+    @Test
     void testConditionAttachedOnlyToUnionBranchIsRejectedRatherThanDiscarded() {
         groups = List.of(ConditionGroup.unrestricted());
         try (SqlSession session = factory(strategy(() -> groups)).openSession()) {
@@ -485,7 +573,7 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
     }
 
     private FieldDataIsolationStrategy strategy(Supplier<List<ConditionGroup>> supplier) {
-        return FieldDataIsolationStrategy.grouped(baseRules(), List.of(new EntityRules(Record.class, PROPERTIES, supplier)));
+        return FieldDataIsolationStrategy.grouped(baseRules(), List.of(new EntityGroupRule(Record.class, PROPERTIES, supplier)));
     }
 
     private List<FieldRule> baseRules() {
@@ -559,6 +647,12 @@ class FieldDataIsolationStrategyGroupedIntegrationTests {
     interface RecordMapper extends BaseMapper<Record> {
         @Select("SELECT d.id FROM grouped_record d ORDER BY d.id")
         List<Long> ids();
+
+        @Select("SELECT d.id FROM grouped_record d ORDER BY d.id")
+        List<Long> customIds(@Param("custom") QueryWrapper custom);
+
+        @Select("SELECT d.id FROM grouped_record d ORDER BY d.id")
+        List<Long> mixedIds(@Param(FlexConsts.QUERY) QueryWrapper query, @Param("custom") QueryWrapper custom);
 
         @Select("SELECT d.id FROM grouped_record d UNION ALL SELECT r.id FROM grouped_record r ORDER BY id")
         List<Long> unionIds();

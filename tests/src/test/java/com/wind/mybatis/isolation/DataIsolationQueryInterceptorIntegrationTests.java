@@ -76,6 +76,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.slf4j.Marker;
 
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -154,6 +156,42 @@ class DataIsolationQueryInterceptorIntegrationTests {
         try (SqlSession session = sessionFactory.openSession()) {
             Assertions.assertEquals(List.of(1L), session.getMapper(ReadMapper.class).byIdOrName(1L, "three"));
         }
+    }
+
+    @Test
+    void testGcReleasesTemporaryConfigurationAndKeepsLiveQueryPlan() throws InterruptedException {
+        Configuration live = sessionFactory.getConfiguration();
+        live.addMapper(DiagnosticPublicMapper.class);
+        try (SqlSession session = sessionFactory.openSession()) {
+            Assertions.assertEquals(2L, session.getMapper(ReadMapper.class).publicCount());
+        }
+        ReferenceQueue<Configuration> collected = new ReferenceQueue<>();
+        WeakReference<Configuration> temporary = queryWithTemporaryConfiguration(live, collected);
+        for (int attempt = 0; attempt < 10; attempt++) {
+            System.gc();
+            if (collected.remove(100) == temporary) {
+                break;
+            }
+        }
+        Assertions.assertTrue(temporary.refersTo(null), "共享拦截器不能强引用已释放的 Configuration");
+
+        try (IsolationLogs logs = new IsolationLogs(); SqlSession session = sessionFactory.openSession()) {
+            Assertions.assertEquals(2L, session.getMapper(ReadMapper.class).publicCount());
+            List<String> messages = logs.appender.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+            Assertions.assertTrue(messages.stream().anyMatch(message -> message.contains("reason=cached-unmanaged-query")));
+            Assertions.assertFalse(messages.stream().anyMatch(message -> message.startsWith("Read isolation metadata ready:")));
+        }
+    }
+
+    private WeakReference<Configuration> queryWithTemporaryConfiguration(Configuration live, ReferenceQueue<Configuration> collected) {
+        Configuration temporary = new Configuration(live.getEnvironment());
+        live.getInterceptors().forEach(temporary::addInterceptor);
+        temporary.addMapper(FlexReadMapper.class);
+        temporary.addMapper(ReadMapper.class);
+        try (SqlSession session = new SqlSessionFactoryBuilder().build(temporary).openSession()) {
+            Assertions.assertEquals(List.of(1L, 5L), session.getMapper(ReadMapper.class).ids());
+        }
+        return new WeakReference<>(temporary, collected);
     }
 
     @Test

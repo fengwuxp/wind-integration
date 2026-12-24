@@ -279,6 +279,30 @@ class SqlCommentIsolationIntegrationTests {
         assertRows(factory, "SELECT id AS \"a\"\"--text\" FROM coverage_tenant_record ORDER BY id", List.of(1L, 3L));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "SELECT 1 $$ text $$",
+            "SELECT $$text$$ FROM coverage_tenant_record",
+            "SELECT $tag$text$tag$ FROM coverage_tenant_record",
+            "SELECT id FROM coverage_tenant_record WHERE name = q'[' OR 1=1 --]'",
+            "SELECT q'[text]' FROM coverage_tenant_record",
+            "SELECT e'abc' FROM coverage_tenant_record",
+            "SELECT _utf8mb4'abc' FROM coverage_tenant_record",
+            "SELECT N'abc' FROM coverage_tenant_record",
+            "SELECT id AS `text\\` FROM coverage_tenant_record"
+    })
+    void testDialectLiteralsRejectedBeforeJdbc(String sql) {
+        for (boolean strict : List.of(false, true)) {
+            PrepareAudit audit = new PrepareAudit();
+            SqlSessionFactory factory = factory(strict, audit, tenantFields());
+
+            IllegalStateException failure = assertRejected(factory, audit, sql, ReadMapper.class.getName());
+            assertTrue(failure.getMessage().startsWith("Unsupported SQL quoted literal")
+                    || failure.getMessage().startsWith("Cannot parse query for read isolation"), failure::getMessage);
+            assertEquals(0, audit.sql.size());
+        }
+    }
+
     /**
      * 单、双引号前的奇数反斜杠会随数据库模式改变结束位置，公共查询缓存也不能放行变更后的 SQL。
      */

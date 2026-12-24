@@ -7,12 +7,15 @@ import net.sf.jsqlparser.parser.StringProvider;
 import net.sf.jsqlparser.parser.Token;
 import net.sf.jsqlparser.parser.TokenMgrException;
 import net.sf.jsqlparser.parser.feature.Feature;
+import org.apache.ibatis.mapping.BoundSql;
+import org.apache.ibatis.mapping.MappedStatement;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
 
 import java.util.regex.Pattern;
 
 /**
- * 隔离日志专用的有界 SQL 诊断视图，不读取绑定值，也不生成可执行 SQL。
+ * 记录读隔离的准备结果、失败阶段和有界 SQL 诊断视图，不读取绑定值，也不生成可执行 SQL。
  * 字面量和复杂引号标识符隐藏，简单反引号名称保留；方言歧义或词法失败时省略正文。
  *
  * @author wuxp
@@ -25,6 +28,53 @@ final class IsolationSqlDiagnostics {
     private static final Pattern SIMPLE_QUOTED_IDENTIFIER_PATTERN = Pattern.compile("`[A-Za-z_][A-Za-z0-9_]*`");
 
     private IsolationSqlDiagnostics() {
+        throw new AssertionError();
+    }
+
+    static void logPreparedQuery(Logger log, MappedStatement statement, BoundSql original, BoundSql isolated,
+                                 boolean debugEnabled, long started) {
+        try {
+            boolean traceEnabled = log.isTraceEnabled();
+            if (!debugEnabled && !traceEnabled) {
+                return;
+            }
+            long elapsedMicros = debugEnabled ? (System.nanoTime() - started) / 1000 : 0;
+            boolean sqlChanged = !original.getSql().equals(isolated.getSql());
+            if (debugEnabled) {
+                log.debug("Read isolation prepared: statement={}, sqlChanged={}, parameterCount={}, elapsedMicros={}",
+                        statement.getId(), sqlChanged, isolated.getParameterMappings().size(), elapsedMicros);
+            }
+            if (traceEnabled) {
+                String before = format(original.getSql());
+                String after = sqlChanged ? format(isolated.getSql()) : before;
+                log.trace("Read isolation SQL: statement={}, sqlChanged={}, before={}, after={}",
+                        statement.getId(), sqlChanged, before, after);
+            }
+        } catch (RuntimeException ignored) {
+            // 诊断展示或日志提交失败不改变查询结果；避免在失败的日志链上递归记录。
+        }
+    }
+
+    static boolean isDebugLoggingEnabled(Logger log) {
+        try {
+            return log.isDebugEnabled();
+        } catch (RuntimeException ignored) {
+            // 过滤器故障时关闭本次摘要，不阻止实际查询。
+            return false;
+        }
+    }
+
+    static void logRejectedQuery(Logger log, MappedStatement statement, PreparationStage stage, RuntimeException failure) {
+        try {
+            // 异常详情可能含 SQL 或业务值，只记定位摘要，原异常交回调用方。
+            Throwable cause = failure.getCause();
+            String causeType = cause == null ? "none" : cause.getClass().getName();
+            StackTraceElement[] stack = failure.getStackTrace();
+            log.warn("Read isolation rejected: statement={}, stage={}, failureType={}, causeType={}, failureSite={}",
+                    statement.getId(), stage, failure.getClass().getName(), causeType, stack.length == 0 ? "unknown" : stack[0]);
+        } catch (RuntimeException ignored) {
+            // 保留查询原始异常，不让日志提交异常将其覆盖。
+        }
     }
 
     /**
@@ -168,5 +218,20 @@ final class IsolationSqlDiagnostics {
 
     private static String omitted(int length, String reason) {
         return "<SQL omitted; length=" + length + "; reason=" + reason + ">";
+    }
+
+    /**
+     * 查询进入 Executor 之前的隔离准备阶段，用于定位失败位置。
+     *
+     * @author wuxp
+     * @since 2026-11-09
+     */
+    enum PreparationStage {
+        RESULT_MAPPING,
+        BOUND_SQL,
+        METADATA,
+        REWRITE,
+        STATEMENT_COPY,
+        CACHE_KEY
     }
 }

@@ -1,6 +1,8 @@
 package com.wind.mybatis.isolation;
 
 import com.wind.integration.core.enums.DataIsolationDimensions;
+import org.apache.ibatis.type.JdbcType;
+import org.apache.ibatis.type.TypeHandler;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.springframework.core.Ordered;
@@ -11,11 +13,17 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
 
 /**
- * 为已登记实体的读取提供隔离条件；策略之间取 AND，不按优先级覆盖结果。
- * 配置应不可变且实现须线程安全，请求范围仅在 resolve 中读取。
+ * 为已登记实体的每个物理表查询提供参数化读取条件，分别处理根查询与策略生成的关系内表。
+ *
+ * <p>同一查询上的所有策略及其返回的条件都取 AND。策略内的并集须显式表达为 OR。
+ * 空授权范围应返回恒假条件，空条件列表表示本策略不再限制。无法确定范围时须抛出异常。
+ *
+ * <p>策略实例可由并发查询共享，配置应不可变。静态匹配和映射签名只依赖实体元数据，
+ * 请求范围在每次调用 {@link #resolve} 或 {@link #resolveRelation} 时读取。
+ *
+ * <p>策略只构造可信谓词。SQL 改写和参数绑定由拦截器执行，业务授权与写入校验由调用方负责。
  *
  * @author wuxp
  * @since 2026-10-30
@@ -27,6 +35,14 @@ public interface DataIsolationStrategy extends Ordered {
      * 仅依据实体元数据判断适用性，不读取请求上下文；结果用于元数据缓存与 SQL 支持边界检查。
      */
     boolean supports(EntityMetadata entity);
+
+    /**
+     * 同一物理表的多份实体映射须有相同的静态隔离语义。默认按完整实体元数据区分，
+     * 策略确认可共享映射时才返回等价签名，不读取请求范围。
+     */
+    default Object mappingSignature(EntityMetadata entity) {
+        return entity;
+    }
 
     /**
      * 为当前物理表叶查询提供条件；UNION 的各分支分别求值，供应者应读取同一请求范围快照。
@@ -69,12 +85,8 @@ public interface DataIsolationStrategy extends Ordered {
     record FieldRule(Class<?> entityType, String property, Supplier<@Nullable DataIsolationScope> scopeSupplier,
                      @Nullable DataIsolationDimensions dimension) {
 
-        private static final Pattern IDENTIFIER_PATTERN = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
-
         public FieldRule {
-            if (!IDENTIFIER_PATTERN.matcher(property).matches()) {
-                throw new IllegalArgumentException("Isolation property must be a simple identifier");
-            }
+            IsolationPropertyBinder.validateProperty(property);
             if (dimension != null && !dimension.isolationType().isAssignableFrom(entityType)) {
                 throw new IllegalArgumentException("Isolation entity must implement " + dimension.isolationType().getName());
             }
@@ -116,18 +128,13 @@ public interface DataIsolationStrategy extends Ordered {
      */
     record QueryContext(String statementId, String tableName, String qualifier, EntityMetadata entity) {
         public String column(String property) {
-            String column = entity.propertyColumns().get(property);
-            if (column == null || !column.matches("[A-Za-z_][A-Za-z0-9_]*")) {
-                throw new IllegalArgumentException("Missing or unsupported isolation column mapping: "
-                        + entity.type().getName() + "." + property);
-            }
-            return qualifier + "." + column;
+            return qualifier + "." + IsolationPropertyBinder.column(entity, property);
         }
     }
 
     /**
-     * 参数化谓词及按占位符顺序排列的值；允许 null，由 MyBatis 默认类型处理器绑定。
-     * 新增参数按运行时 Java 类型选择处理器，原查询的 JDBC 类型与 TypeHandler 保持不变。
+     * 参数化谓词及按占位符顺序排列的值。普通参数按运行时 Java 类型绑定，允许 null。
+     * 需要指定处理器时使用 {@link TypedValue}，原查询参数的 JDBC 类型和处理器保持不变。
      *
      * @param sql    参数化 SQL 谓词
      * @param values 按占位符顺序排列的参数值
@@ -144,6 +151,20 @@ public interface DataIsolationStrategy extends Ordered {
 
         public static Condition of(String sql, Object... values) {
             return new Condition(sql, Arrays.asList(values));
+        }
+
+        /**
+         * 保留单个占位符的显式类型信息。绑定时优先复用当前 MyBatis 配置登记的处理器实例。
+         *
+         * @param value       实际绑定值，可为 null
+         * @param javaType    参数声明的 Java 类型
+         * @param typeHandler 处理该参数的类型处理器
+         * @param jdbcType    显式 JDBC 类型，未指定时为 null
+         * @author wuxp
+         * @since 2026-12-24
+         */
+        public record TypedValue(@Nullable Object value, Class<?> javaType, Class<? extends TypeHandler<?>> typeHandler,
+                                 @Nullable JdbcType jdbcType) {
         }
 
         /**

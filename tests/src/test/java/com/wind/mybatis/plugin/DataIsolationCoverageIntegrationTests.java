@@ -4,11 +4,23 @@ import com.mybatisflex.core.BaseMapper;
 import com.wind.mybatis.isolation.DataIsolationScope;
 import com.wind.mybatis.isolation.DataIsolationStrategy.FieldRule;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.EntityGroupRule;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.cache.CacheKey;
 import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
 import org.apache.ibatis.exceptions.PersistenceException;
+import org.apache.ibatis.executor.Executor;
+import org.apache.ibatis.mapping.BoundSql;
 import org.apache.ibatis.mapping.Environment;
+import org.apache.ibatis.mapping.MappedStatement;
+import org.apache.ibatis.mapping.SqlCommandType;
+import org.apache.ibatis.plugin.Interceptor;
+import org.apache.ibatis.plugin.Intercepts;
+import org.apache.ibatis.plugin.Invocation;
+import org.apache.ibatis.plugin.Signature;
 import org.apache.ibatis.session.Configuration;
+import org.apache.ibatis.session.ResultHandler;
+import org.apache.ibatis.session.RowBounds;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.ibatis.session.SqlSessionFactoryBuilder;
 import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
@@ -75,6 +87,37 @@ class DataIsolationCoverageIntegrationTests {
         }
     }
 
+    @Test
+    void testSixArgumentQueryFreezesUnchangedSqlForDownstreamPlugin() throws Exception {
+        Configuration configuration = configuration(TenantMapper.class, PlainMapper.class);
+        configuration.addInterceptor(new RereadSqlInterceptor());
+        configuration.addInterceptor(strict(Set.of(CoveragePlainRecord.class)));
+        MappedStatement plain = configuration.getMappedStatement(ReadMapper.class.getName() + ".plainIds");
+        MappedStatement dynamic = new MappedStatement.Builder(configuration, "coverage.dynamic",
+                ignored -> new BoundSql(configuration, "SELECT id FROM coverage_tenant_record", List.of(), null),
+                SqlCommandType.SELECT).resultMaps(plain.getResultMaps()).build();
+        Executor executor = configuration.newExecutor(new JdbcTransactionFactory().newTransaction(dataSource, null, false));
+        try {
+            BoundSql checked = plain.getBoundSql(null);
+            CacheKey key = executor.createCacheKey(dynamic, null, RowBounds.DEFAULT, checked);
+            assertEquals(List.of(11L, 12L, 13L), executor.query(dynamic, null, RowBounds.DEFAULT, null, key, checked));
+        } finally {
+            executor.close(true);
+        }
+    }
+
+    @Intercepts(@Signature(type = Executor.class, method = "query", args = {
+            MappedStatement.class, Object.class, RowBounds.class, ResultHandler.class, CacheKey.class, BoundSql.class
+    }))
+    static class RereadSqlInterceptor implements Interceptor {
+        @Override
+        public Object intercept(Invocation invocation) throws Throwable {
+            Object[] args = invocation.getArgs();
+            args[5] = ((MappedStatement) args[0]).getBoundSql(args[1]);
+            return invocation.proceed();
+        }
+    }
+
     /** 另一实例已安装不能替代当前实例的安装校验。 */
     @Test
     void testValidationRequiresTheSameInstalledInstance() {
@@ -87,6 +130,33 @@ class DataIsolationCoverageIntegrationTests {
                 () -> other.validate(factory.getConfiguration(), CoverageTenantRecord.class));
         Configuration uninstalled = configuration(TenantMapper.class);
         assertThrows(IllegalStateException.class, () -> installed.validate(uninstalled, CoverageTenantRecord.class));
+    }
+
+    @Test
+    void testValidationRequiresSpecificStrategyWithoutReadingGroups() {
+        FieldDataIsolationStrategy tenant = tenantFields();
+        FieldDataIsolationStrategy grouped = FieldDataIsolationStrategy.grouped(List.of(
+                new EntityGroupRule(CoverageTenantRecord.class, Set.of("id"), () -> {
+                    throw new AssertionError("启动校验不能读取请求分组");
+                })));
+        DataIsolationQueryInterceptor missing = new DataIsolationQueryInterceptor(List.of(tenant));
+        Configuration incomplete = factory(missing, TenantMapper.class).getConfiguration();
+        assertDoesNotThrow(() -> missing.validate(incomplete, CoverageTenantRecord.class));
+        IllegalStateException absent = assertThrows(IllegalStateException.class,
+                () -> missing.validate(incomplete, grouped, CoverageTenantRecord.class));
+        assertTrue(absent.getMessage().contains("has not registered the required strategy"));
+
+        DataIsolationQueryInterceptor installed = new DataIsolationQueryInterceptor(List.of(tenant, grouped));
+        Configuration complete = factory(installed, TenantMapper.class, PlainMapper.class).getConfiguration();
+        tenantScope = null;
+        assertDoesNotThrow(() -> installed.validate(complete, grouped, CoverageTenantRecord.class));
+        assertThrows(IllegalStateException.class, () -> installed.validate(complete, tenantFields(), CoverageTenantRecord.class));
+        assertThrows(IllegalStateException.class, () -> installed.validate(incomplete, grouped, CoverageTenantRecord.class));
+        assertThrows(IllegalStateException.class, () -> installed.validate(complete, tenant, CoverageTenantAliasRecord.class));
+        IllegalStateException mismatch = assertThrows(IllegalStateException.class,
+                () -> installed.validate(complete, grouped, CoverageTenantRecord.class, CoveragePlainRecord.class));
+        assertEquals("Required entity is not protected by the specified isolation strategy: "
+                + CoveragePlainRecord.class.getName(), mismatch.getMessage());
     }
 
     /** 即使策略能匹配实体，requiredEntities 仍必须存在于当前工厂的 Mapper 登记中。 */

@@ -154,7 +154,7 @@ class DataIsolationSpringIntegrationTests {
         @Bean
         DataIsolationStrategy ownerIsolation() {
             return new FieldDataIsolationStrategy(List.of(
-                    new FieldRule(OrderRecord.class, "ownerId", () -> DataIsolationScope.of(7L))), 100);
+                    new FieldRule(OrderRecord.class, "ownerId", () -> DataIsolationScope.of(7L)))).withOrder(100);
         }
 
         @Bean

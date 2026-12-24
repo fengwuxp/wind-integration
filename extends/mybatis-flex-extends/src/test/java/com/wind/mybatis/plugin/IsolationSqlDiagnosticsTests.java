@@ -1,13 +1,57 @@
 package com.wind.mybatis.plugin;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.LoggerContext;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.wind.mybatis.plugin.IsolationSqlDiagnostics.PreparationStage;
+import org.apache.ibatis.builder.StaticSqlSource;
+import org.apache.ibatis.mapping.MappedStatement;
+import org.apache.ibatis.mapping.SqlCommandType;
+import org.apache.ibatis.session.Configuration;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeoutException;
 
 class IsolationSqlDiagnosticsTests {
 
     private static final int SQL_DIAGNOSTIC_LIMIT = 16 * 1024;
+
+    @Test
+    void testRejectedQueryLogsOnlyFailureAndDirectCauseTypesWithoutMessages() {
+        String sql = "SELECT 'private-query-literal' FROM records";
+        assertRejectedLog(new IllegalStateException(sql, new TimeoutException(sql)), "java.util.concurrent.TimeoutException");
+        assertRejectedLog(new IllegalStateException(sql, new RejectedExecutionException(sql, new TimeoutException(sql))),
+                "java.util.concurrent.RejectedExecutionException");
+        assertRejectedLog(new IllegalStateException(sql), "none");
+    }
+
+    private void assertRejectedLog(IllegalStateException failure, String causeType) {
+        Logger logger = new LoggerContext().getLogger("test.rejected");
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logger.addAppender(logs);
+        Configuration configuration = new Configuration();
+        MappedStatement statement = new MappedStatement.Builder(configuration, "test.rejected",
+                new StaticSqlSource(configuration, "SELECT id FROM records"), SqlCommandType.SELECT).build();
+
+        logs.start();
+        try {
+            IsolationSqlDiagnostics.logRejectedQuery(logger, statement, PreparationStage.REWRITE, failure);
+        } finally {
+            logs.stop();
+        }
+
+        Assertions.assertEquals(1, logs.list.size());
+        ILoggingEvent event = logs.list.getFirst();
+        Assertions.assertEquals(Level.WARN, event.getLevel());
+        Assertions.assertNull(event.getThrowableProxy());
+        Assertions.assertEquals("Read isolation rejected: statement=test.rejected, stage=REWRITE, failureType=java.lang.IllegalStateException, "
+                + "causeType=" + causeType + ", failureSite=" + failure.getStackTrace()[0], event.getFormattedMessage());
+    }
 
     @Test
     void testPreservesQueryStructureAndPlaceholders() {

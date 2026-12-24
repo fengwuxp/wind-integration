@@ -17,6 +17,11 @@ import java.util.List;
 @NullMarked
 public record DataIsolationScope(boolean unrestricted, List<?> values) {
 
+    /**
+     * 仅解除当前维度的限制，其他隔离规则仍然生效。
+     */
+    public static final DataIsolationScope UNRESTRICTED = new DataIsolationScope(true, List.of());
+
     public DataIsolationScope {
         values = List.copyOf(values);
         if (unrestricted && !values.isEmpty()) {
@@ -34,6 +39,6 @@ public record DataIsolationScope(boolean unrestricted, List<?> values) {
     }
 
     public static DataIsolationScope unrestrictedScope() {
-        return new DataIsolationScope(true, List.of());
+        return UNRESTRICTED;
     }
 }

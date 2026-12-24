@@ -164,6 +164,55 @@ class SelectIsolationExecutionTests {
         }
     }
 
+    /**
+     * 同时覆盖共享单表、不同语句的首次解析及不可缓存的 UNION，每个调用方的参数独立绑定。
+     */
+    @Test
+    void test500VirtualThreadsRewriteSharedAndDistinctStatements() throws Exception {
+        int count = 500;
+        ThreadLocal<Long> tenants = new ThreadLocal<>();
+        Configuration configuration = configuration();
+        FieldDataIsolationStrategy fields = new FieldDataIsolationStrategy(List.of(
+                FieldRule.forDimension(TENANT, "tenantId", () -> DataIsolationScope.of(tenants.get()))));
+        SelectIsolationRewriter rewriter = new SelectIsolationRewriter(configuration, fields);
+        MappedStatement shared = statement(configuration);
+        String union = "SELECT id FROM protected_records UNION ALL SELECT id FROM protected_records";
+        CountDownLatch ready = new CountDownLatch(count);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> results = new ArrayList<>();
+        try (ExecutorService callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (long id = 1; id <= count; id++) {
+                long tenant = id;
+                results.add(callers.submit(() -> {
+                    ready.countDown();
+                    await(start);
+                    tenants.set(tenant);
+                    try {
+                        assertTrue(Thread.currentThread().isVirtual());
+                        assertTenant(rewriter.rewrite(shared, shared.getBoundSql(null)), tenant);
+                        MappedStatement distinct = new MappedStatement.Builder(configuration, "test.execution." + tenant,
+                                new StaticSqlSource(configuration, "SELECT id FROM protected_records"), SqlCommandType.SELECT).build();
+                        assertTenant(rewriter.rewrite(distinct, distinct.getBoundSql(null)), tenant);
+                        BoundSql branches = rewriter.rewrite(shared, new BoundSql(configuration, union, List.of(), null));
+                        assertEquals(List.of(tenant, tenant), branches.getParameterMappings().stream()
+                                .map(mapping -> branches.getAdditionalParameter(mapping.getProperty())).toList());
+                    } finally {
+                        tenants.remove();
+                    }
+                }));
+            }
+            try {
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+            } finally {
+                start.countDown();
+            }
+            for (Future<?> result : results) {
+                result.get();
+            }
+            assertEquals(count, results.size());
+        }
+    }
+
     @Test
     void testConcurrentRewritesUseEachCallerScope() throws Exception {
         ThreadLocal<Long> tenants = new ThreadLocal<>();

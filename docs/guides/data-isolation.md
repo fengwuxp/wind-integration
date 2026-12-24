@@ -177,11 +177,18 @@ public SmartInitializingSingleton validateDataIsolation(
 | 公共实体同时匹配隔离策略，或没有登记 Mapper | 拒绝；公共声明不能覆盖保护规则 |
 | 实际 SQL 涉及未知表 | 查询拒绝，包括嵌套位置引用；不能因没有规则而直通 |
 | schema 限定映射/表名、CTE | 严格模式拒绝，避免同名表及 CTE 别名被误认为已登记物理表 |
-| `validate(configuration, requiredEntities...)` | 检查本实例已安装；预热静态绑定；要求指定实体已登记且匹配策略，不读取请求范围 |
+| `validate(configuration, requiredEntities...)` | 检查本实例已安装，预热静态绑定，要求指定实体已登记且至少匹配一条策略 |
+| `validate(configuration, requiredStrategy, requiredEntities...)` | 还要求拦截器登记了指定策略实例，且每个实体均由该实例保护。两种校验都不读取请求范围或调用分组供应者 |
 
 确实无需隔离的字典等实体可通过 `Set.of(PublicDictionaryEntity.class)` 声明；它们仍须有 BaseMapper。纯字面量 SELECT 不需要实体。公共声明按插件实例固定，多工厂若分类不同，应分别组装插件。requiredEntities 可直接从应用已有资源登记中提取，不必再维护一份平行清单。
 
-严格模式检查实体是否已分类，`validate` 要求指定实体至少命中一条策略。例如租户规则已经匹配，漏配用户规则时启动校验仍可通过。用同租户、不同用户的两条记录验证列表、计数和按 ID 查询，再核对权限模块的对象判断。各数据源分别验证，详见[接入验证](../reference/data-isolation-diagnostics.md#接入时验证什么)。
+当订单还必须受独立分组策略保护时，单独验证实体可能只命中租户规则。把装配到策略集合中的同一个 `orderGroups` 实例传给启动校验，在上面的工厂循环中加入以下调用。
+
+```java
+interceptor.validate(factory.getConfiguration(), orderGroups, OrderEntity.class);
+```
+
+另一份同类型实例无法替代已装配实例。每个实体都需要在当前工厂登记 BaseMapper 并匹配该策略。校验只覆盖静态匹配，仍要用同租户、不同用户的两条记录验证列表、计数和按 ID 查询，再核对权限模块的对象判断。各数据源分别验证，详见[接入验证](../reference/data-isolation-diagnostics.md#接入时验证什么)。
 
 **与 Flex 原生租户隔离配合**
 
@@ -239,13 +246,16 @@ executor.execute(ContextPropagationTaskDecorator.of().decorate(() -> {
 
 ### 配置字段与允许范围
 
-`FieldDataIsolationStrategy` 提供显式规则构造，以及主动选择默认四维的工厂方法：
+根据所需的基础维度和分组选择 `FieldDataIsolationStrategy` 的构造方式。
 
 | 构造方式 | 生效规则 |
 | --- | --- |
 | `FieldDataIsolationStrategy.withDefaults(customRules)` | 明确启用四个默认维度，自定义维度规则优先；普通字段规则额外追加 |
-| `new FieldDataIsolationStrategy(rules)` | 仅使用显式规则，不补默认维度；可用第二个构造参数指定顺序 |
-| `FieldDataIsolationStrategy.grouped(baseRules, registrations)` | 基础规则 AND 已登记实体的完整分组；分组内 AND、分组间 OR，不补默认维度 |
+| `new FieldDataIsolationStrategy(rules)` | 仅使用显式规则，不补默认维度 |
+| `FieldDataIsolationStrategy.grouped(groupRules)` | 仅使用已登记实体的完整分组，组内 AND、组间 OR |
+| `FieldDataIsolationStrategy.grouped(baseRules, groupRules)` | 基础规则与完整分组取 AND，不补默认维度 |
+
+以上入口都可链式调用 `withOrder(int)`，例如 `FieldDataIsolationStrategy.grouped(groupRules).withOrder(10)`。默认顺序为 0，值越小越先执行，同值保持传入顺序。原策略保持不变，装配拦截器和调用策略级 `validate` 时应使用同一个返回实例。
 
 `FieldRule(entityType, property, scopeSupplier, dimension)` 中，`property` 是 **Java 持久化属性名**，由 Flex 元数据解析物理列。上例应填写 `workspaceId`，不能填写 `organization_id`。单独添加 getter 别名不会建立持久化映射。
 
@@ -348,14 +358,14 @@ FieldDataIsolationStrategy fields = FieldDataIsolationStrategy.withDefaults(List
 | `DataIsolationScope.of(100L)` | `column = ?` |
 | `DataIsolationScope.ofValues(List.of(100L, 200L))` | `column IN (?, ?)` |
 | `DataIsolationScope.of(null)` 或空集合 | `1 = 0` |
-| `DataIsolationScope.unrestrictedScope()` | 本条规则不追加条件，其他规则继续执行 |
+| `DataIsolationScope.UNRESTRICTED` | 本条规则不追加条件，其他规则继续执行。`unrestrictedScope()` 返回同一实例 |
 | Supplier 返回 null 或抛异常 | 拒绝查询 |
 
 默认规则取得的租户、工作空间或环境值为 null 时，`of(null)` 产生有效空范围。`TEST_DATA` 未绑定且没有继承值时取 `false`，会匹配正式数据。自定义 Supplier 直接返回 null 时缺少必要的范围结果，查询会被拒绝。
 
-范围集合不可修改、不允许 null 元素，元素本身不做深拷贝。新增参数按值的 Java 类型选择 TypeHandler，不自动复用实体字段的专属加密处理器。
+范围集合不可修改、不允许 null 元素，元素本身不做深拷贝。基础规则按实体属性的实际 Java 类型逐值校验，包括父类泛型实参和基本类型的包装类。String 属性不接受 Long 范围值。字段规则保留 `@Column` 声明的自定义 TypeHandler 及其显式 JDBC 类型，接入方须保证处理器能作确定性等值匹配。使用 `AbstractEncryptBaseTypeHandler` 子类的隔离属性在静态绑定时被拒绝。
 
-Supplier 在每次查询中调用，应读取请求内已准备好的结果；不要在单例初始化时固定某个用户的范围，也不要在 Supplier 中再查权限库或递归调用受管 Mapper。IN 集合不自动分批，没有内置数量上限，接入方需按数据库限制和数据规模控制。
+Supplier 在每次查询中调用，应读取请求内已准备好的结果；不要在单例初始化时固定某个用户的范围，也不要在 Supplier 中再查权限库或递归调用受管 Mapper。基础规则和分组规则的单个字段 `IN` 最多接受 1000 个值，超限拒绝，不自动分批。还须核对数据库整条语句的参数上限。
 
 平台操作获准读取多个目标租户时，可用 `FieldRule.forDimension(TENANT, "tenantId", targetTenantScopes)` 覆盖默认租户规则，让 targetTenantScopes 返回已校验的 `ofValues(...)`；保留其他维度。仅某类实体允许此范围时，使用实体级 FieldRule。目标实体未实现 TenantIsolationObject 时使用普通字段规则。账号归属、权限来源租户和目标数据租户应分别确定，不能用“忽略租户”代替一个有限的目标集合。
 
@@ -369,7 +379,7 @@ FieldDataIsolationStrategy fields = FieldDataIsolationStrategy.withDefaults(List
             if (operatorAccess.requireTestOperator()) {
                 return DataIsolationScope.of(true);
             }
-            return DataIsolationScope.unrestrictedScope();
+            return DataIsolationScope.UNRESTRICTED;
         })));
 ```
 
@@ -384,14 +394,14 @@ FieldDataIsolationStrategy fields = FieldDataIsolationStrategy.withDefaults(List
 ```java
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy.ConditionGroup;
-import com.wind.mybatis.isolation.FieldDataIsolationStrategy.EntityRules;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.EntityGroupRule;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy.FieldCondition;
 
 import java.util.List;
 import java.util.Set;
 
-FieldDataIsolationStrategy grouped = FieldDataIsolationStrategy.grouped(List.of(), List.of(
-        new EntityRules(OrderEntity.class, Set.of("tenantId", "workspaceId"), () -> List.of(
+FieldDataIsolationStrategy grouped = FieldDataIsolationStrategy.grouped(List.of(
+        new EntityGroupRule(OrderEntity.class, Set.of("tenantId", "workspaceId"), () -> List.of(
                 new ConditionGroup(List.of(
                         FieldCondition.ofValues("tenantId", List.of(10L)),
                         FieldCondition.ofValues("workspaceId", List.of("100"))), List.of()),
@@ -400,7 +410,7 @@ FieldDataIsolationStrategy grouped = FieldDataIsolationStrategy.grouped(List.of(
                         FieldCondition.ofValues("workspaceId", List.of("200"))), List.of())))));
 ```
 
-沿用前面的 `OrderEntity`，工作空间值使用字符串，物理列为 `organization_id`。该示例生成 `(tenant_id = ? AND organization_id = ?) OR (tenant_id = ? AND organization_id = ?)`，参数依次为 `10L`、`"100"`、`20L`、`"200"`。示例的第一个 `List.of()` 表示没有配置 `baseRules`。下面的空列表指已登记实体的 `groups` 供应者返回值。
+沿用前面的 `OrderEntity`，工作空间值使用字符串，物理列为 `organization_id`。该示例生成 `(tenant_id = ? AND organization_id = ?) OR (tenant_id = ? AND organization_id = ?)`，参数依次为 `10L`、`"100"`、`20L`、`"200"`。本例只配置分组。下表列出已登记实体的 `groupsSupplier` 返回不同结果时的查询行为。
 
 | 供应者返回值 | 分组结果 | 对查询的影响 |
 | --- | --- | --- |
@@ -413,18 +423,36 @@ FieldDataIsolationStrategy grouped = FieldDataIsolationStrategy.grouped(List.of(
 
 运行时供应者应读取已准备好的完整范围。分组结果始终与原业务条件、`baseRules` 和其他适用策略取交。基础边界也可用独立的 `withDefaults(...)` 策略配置。分组不响应内置维度忽略。
 
-- EntityRules 精确匹配实体，同一实体不得重复登记；properties 是静态根属性白名单，启动检查不调用 groups。不同实体映射同一张表且采用精确实体分组时拒绝，不能选择某个实体的范围代替另一个。
-- 每个 SQL 叶只读取一次完整 groups，UNION 各叶仍使用各自 QueryContext；不缓存请求分组或生成后的别名条件。组内字段可重复，同属性的两条条件仍是 AND，不覆盖或并值。
+- `EntityGroupRule` 按实体类型精确匹配，同一实体不得重复登记。启动时只校验静态根属性白名单 `allowedProperties`，不调用 `groupsSupplier`。不同实体映射同一张表且采用精确实体分组时拒绝，不能选择某个实体的范围代替另一个。
+- 每个 SQL 叶只调用一次 `groupRule.groupsSupplier().get()` 读取完整分组。UNION 各叶仍使用各自的 `QueryContext`，不缓存请求分组或生成后的别名条件。组内字段可重复，同属性的两条条件仍是 AND，不覆盖或并值。
 - `FieldCondition.ofValues(property, values)` 的值集合为空时，该字段条件为 FALSE，单值为等式，多值为 IN。值不能含 null。`isNotNull(property)` 只表达字段非空，接入方须确认这足以证明所需归属或关联存在。
-- 新分组字段依据真实实体字段类型绑定：类型已匹配的值直接使用；字符串引用经 Spring 转换后必须能还原为同一文本。`"001"` 映射 Long 字段失败，映射 String 字段仍为 `"001"`；不匹配的非字符串值失败。原 FieldRule 参数行为保持不变。
+- 新分组字段依据真实实体字段类型绑定：类型已匹配的值直接使用；字符串引用经 Spring 转换后必须能还原为同一文本。`"001"` 映射 Long 字段失败，映射 String 字段仍为 `"001"`；不匹配的非字符串值失败。基础 `FieldRule` 不执行这种字符串转换。
 - ConditionGroup.trustedConditions 接收可信 `Function<QueryContext, Condition>`，可以提供[用关系表约束读取](#用关系表约束读取)支持的完整关系叶。关系条件需使用真实外内关联，context 与选择条件若要求同一关系行，必须在一个 EXISTS 内共同表达；回调自行按已知关系字段绑定参数，不通过字段反射猜关系结构。
 - `resolveRelation` 只执行 baseRules，不调用分组 Supplier，也不递归套用根资源分组。内表的租户/工作空间等基础边界仍执行；分组不代替基础边界登记。
 
 #### 复用完整分组条件
 
-`FieldDataIsolationStrategy.compileGroup(context, properties, group)` 将一条完整分组编译为 AND 条件，空组为真。`compileGroups(context, properties, groups)` 按顺序编译所有分组并取 OR，空列表为假。有恒真分支时仍校验其余分组。两者都使用当前查询别名、属性白名单和字段类型转换，关系结构及占位符由拦截器继续校验。
+| 调用 | 生成的条件 |
+| --- | --- |
+| `field.toCondition(context)` | 解析一个可信的 `FieldCondition`，使用实际表别名、列映射和字段类型。属性名由应用指定 |
+| `group.toCondition(context, allowedProperties)` | 校验字段白名单，组内取 AND。空组返回 `1 = 1` |
+| `ConditionGroup.anyOf(context, allowedProperties, groups)` | 按顺序校验所有组并取 OR。空列表返回 `1 = 0` |
 
-按主键核对一批目标时，先编译目标 ID 条件和完整授权分组，再用 `targets.and(granted)` 取交。授权分支再多，主键条件也约束整个并集。编译方法只返回参数化条件，不执行查询，不包含租户等独立基础隔离。
+当字段和可信条件都为空时，`group.isUnrestricted()` 返回 `true`。即使存在这样的组，也会先校验所有同级分组。策略的 `resolve` 随后省去恒真并集，保留基础规则和其他策略。
+
+按主键限定一批订单时，在查询回调中使用当前 `context`。应用提供本批目标 `orderIds`、已登记属性集合 `allowedProperties` 和完整授权分组 `grantedGroups`。
+
+```java
+import com.wind.mybatis.isolation.DataIsolationStrategy.Condition;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.ConditionGroup;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.FieldCondition;
+
+Condition targets = FieldCondition.ofValues("id", orderIds).toCondition(context);
+Condition granted = ConditionGroup.anyOf(context, allowedProperties, grantedGroups);
+Condition visible = targets.and(granted);
+```
+
+主键条件约束整个授权并集。上述方法只构造参数化条件，不执行查询。拦截器还会校验关系结构和占位符，并追加已配置的租户等独立基础隔离。
 
 `Condition.and(other)`、`or(other)` 保留两侧完整分组与参数顺序。`not()` 表达“没有命中该条件”，生成 `(原条件) IS NOT TRUE`：原条件为 FALSE 或 SQL UNKNOWN 时均为真，原条件为 TRUE 时为假。因此字段为 NULL 且比较结果为 UNKNOWN 时，取补集后仍会保留该记录；这与普通 SQL NOT 不同。完整分组的编译、来源和结构校验不能因旁边有恒真或恒假条件而省略。
 
@@ -478,6 +506,7 @@ FieldDataIsolationStrategy 对被忽略维度跳过 Supplier 与条件生成，�
 | 方法 | 契约 |
 | --- | --- |
 | `supports(EntityMetadata)` | 只依据实体类型及列映射判断适用性；结果可缓存，不读取请求范围 |
+| `mappingSignature(EntityMetadata)` | 同名物理表的静态映射比较依据，默认使用完整实体元数据。只有隔离语义相同才可共享签名 |
 | `resolve(QueryContext)` | 为当前根表返回参数化条件；空列表不追加，异常拒绝 |
 | `resolveRelation(QueryContext)` | 为可信策略生成的关系内表提供标量约束；默认拒绝，见[用关系表约束读取](#用关系表约束读取) |
 | `getOrder()` | Spring Ordered 顺序，越小越早；默认 0，同值保持输入顺序 |
@@ -505,9 +534,12 @@ UNION 的各分支分别调用根查询策略，同一实体出现多次也会�
 | `EntityMetadata` | 实体类型与 Java 属性到物理列的映射，用于静态适用性与字段校验 |
 | `QueryContext` | statement ID、物理表、当前别名/限定名及实体元数据；`column(property)` 生成当前表的列引用 |
 | `Condition` | SQL 谓词与按占位符顺序排列的参数值，是策略与执行器之间的结果契约 |
+| `Condition.TypedValue(value, javaType, typeHandler, jdbcType)` | 显式指定参数的 Java 类型、处理器类型和可选 JDBC 类型。原始值可为 null |
 | `FieldRule` | 可复用的字段规则值对象：目标类型、Java 属性、范围 Supplier、可选内置维度；不是所有策略的必需输入 |
 
-FieldRule 本身不决定 AND/OR、覆盖或忽略，消费它的策略负责这些语义。FieldDataIsolationStrategy 的基础 FieldRule 按 AND 执行；新增 EntityRules 的完整分组在组内 AND、组间 OR，最后再与基础规则 AND。元数据映射及 Condition 参数列表会复制为不可修改集合，但参数对象本身不做深拷贝。
+普通列在 `Condition.values()` 中保留原始值。字段策略为显式声明自定义处理器的列生成 `Condition.TypedValue`。绑定时优先使用当前 MyBatis 工厂已登记的该类型处理器实例，未登记时才按 Java 类型和处理器类型创建实例。
+
+FieldRule 本身不决定 AND/OR、覆盖或忽略，消费它的策略负责这些语义。FieldDataIsolationStrategy 的基础 FieldRule 按 AND 执行。`EntityGroupRule` 的完整分组在组内 AND、组间 OR，最后再与基础规则 AND。元数据映射及 Condition 参数列表会复制为不可修改集合，但参数对象本身不做深拷贝。
 
 `getOrder()` 只控制策略执行顺序。各策略及其返回的多个 `Condition` 都取 AND。需要 OR 时，在同一个条件中保留完整分组。
 
@@ -599,28 +631,21 @@ AND（同一资源、同一授权作用域内的有效权限分支并集）
 
 ```java
 import com.mybatisflex.core.query.QueryWrapper;
-import com.wind.mybatis.isolation.FieldDataIsolationStrategy;
-import com.wind.mybatis.isolation.FieldDataIsolationStrategy.ConditionGroup;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy.FieldCondition;
 import com.wind.mybatis.plugin.DataIsolationQueryInterceptor;
 
-import java.util.List;
-import java.util.Set;
-
-ConditionGroup selected = new ConditionGroup(
-        List.of(FieldCondition.ofValues("id", allowedOrderIds)), List.of());
+FieldCondition selected = FieldCondition.ofValues("id", allowedOrderIds);
 QueryWrapper query = DataIsolationQueryInterceptor.addCondition(
-        QueryWrapper.create(), OrderEntity.class,
-        context -> FieldDataIsolationStrategy.compileGroup(context, Set.of("id"), selected));
+        QueryWrapper.create(), OrderEntity.class, selected::toCondition);
 long visibleCount = orderMapper.selectCountByQuery(query);
 ```
 
 该计数仍受全部基础边界和读取策略约束，只表示本次条件下可见的记录数，不是写授权结论。回调使用实际查询的 QueryContext 生成参数化条件，不执行 I/O，也不接收外部 SQL；QueryWrapper 携带的条件随该对象保留，不应跨请求复用可变授权闭包。
 
 - entityType 按精确实体匹配，条件应用于全部匹配的物理表叶查询，包括 UNION 中的每个匹配分支；不应用于关系内表。实体必须在当前工厂登记，且出现在实际叶查询中，否则拒绝。
-- 条件附在最终根查询对象上。Flex 计数产生的单一 FROM 派生包装会保留条件；单独附在 UNION 子分支或 WHERE 子查询上会拒绝。
-- 参数须为 QueryWrapper，或通过 `FlexConsts.QUERY` 保存查询对象，沿用 Flex BaseMapper 参数协议；自定义 Mapper 的其他参数名不属于此入口。
-- 普通模式下，已登记但没有匹配常驻策略的实体也会执行附加条件，不受“无需隔离 SQL”跳过缓存影响。严格模式仍要求实体匹配策略或明确声明为公共实体，附加条件不替代分类。
+- 条件附在最终根查询对象上。Flex 计数产生的单一 FROM 派生包装会保留条件。若带条件的对象也出现在投影、WHERE、HAVING、UNION 子分支、JOIN 表、ON 或 WITH 子查询中，插件会拒绝查询，命中改写缓存时也会检查。
+- 参数须为 QueryWrapper，或通过 `FlexConsts.QUERY` 保存查询对象，沿用 Flex BaseMapper 参数协议。其他参数名绑定的 QueryWrapper 或其子查询携带附加条件时拒绝执行。普通自定义参数不受影响，同一根对象的 MyBatis 参数别名按对象身份去重。
+- 普通模式下，已登记但没有匹配常驻策略的实体也会执行附加条件，即使相同 SQL 已缓存也会校验并执行本次条件。严格模式仍要求实体匹配策略或明确声明为公共实体，附加条件不替代分类。
 
 ### 用关系表约束读取
 
@@ -630,7 +655,7 @@ long visibleCount = orderMapper.selectCountByQuery(query);
 import com.wind.mybatis.isolation.DataIsolationStrategy.Condition;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy.ConditionGroup;
-import com.wind.mybatis.isolation.FieldDataIsolationStrategy.EntityRules;
+import com.wind.mybatis.isolation.FieldDataIsolationStrategy.EntityGroupRule;
 import com.wind.mybatis.isolation.FieldDataIsolationStrategy.FieldCondition;
 
 import java.util.List;
@@ -639,7 +664,7 @@ import java.util.Set;
 import java.util.function.Supplier;
 
 static FieldDataIsolationStrategy orderVisibility(Supplier<Long> preparedUserIds) {
-    return FieldDataIsolationStrategy.grouped(List.of(), List.of(new EntityRules(
+    return FieldDataIsolationStrategy.grouped(List.of(new EntityGroupRule(
             OrderEntity.class, Set.of("id", "tenantId", "ownerId"), () -> {
                 Long userId = Objects.requireNonNull(preparedUserIds.get(), "缺少可信用户");
                 ConditionGroup owned = new ConditionGroup(
@@ -657,7 +682,7 @@ static FieldDataIsolationStrategy orderVisibility(Supplier<Long> preparedUserIds
 }
 ```
 
-`orderVisibility` 的 `grouped(List.of(), ...)` 只提供 DATA 分组。订单和成员实体均须登记 BaseMapper，并分别配置基础隔离。示例中成员表为 `t_order_member`，列名来自业务模块，用户 ID 通过参数绑定。若关系还有有效期、状态或团队要求，须在同一条关系记录上核对。
+`orderVisibility` 使用 `grouped(groupRules)`，只提供 DATA 分组。订单和成员实体均须登记 BaseMapper，并分别配置基础隔离。示例中成员表为 `t_order_member`，列名来自业务模块，用户 ID 通过参数绑定。若关系还有有效期、状态或团队要求，须在同一条关系记录上核对。
 
 **允许范围与同一归属要分别验证。** 假设租户 101、102 均可见，两边都有订单 8，只有 102 存在当前用户的成员关系。只按订单号关联会让 101 的订单也命中，因此示例还要求内外表租户相等。Wind 追加的内表不一定已有 Flex 租户条件，须为成员实体配置独立的基础字段规则。
 
@@ -710,7 +735,9 @@ public List<Condition> resolveRelation(QueryContext context) {
 | 未登记表或所有策略均不匹配的表 | 未附加本次查询条件时，普通模式保留直通；严格模式要求已登记且匹配策略，或明确声明为公共实体 |
 | INSERT、UPDATE、DELETE | 插件直通，写控制另行执行 |
 
-原业务 SQL 的 EXISTS 只允许 SELECT 1，最多一个 JOIN/INNER JOIN。内表须在同一工厂登记且没有任何适用的 Wind 隔离策略，不支持 schema、重复别名、内部嵌套、分组、排序、分页或锁。带此类子查询时，外层 WHERE 中的 NOT 表达式也会被拒绝。业务负责相关条件及内表边界；此路径不会调用 resolveRelation，不能照搬策略生成条件的能力。
+原业务 SQL 的 EXISTS 只允许 SELECT 1，最多一个 JOIN/INNER JOIN。内表须在同一工厂登记且没有任何适用的 Wind 隔离策略，不支持 schema、重复别名、内部嵌套、分组、排序、分页或锁。业务负责关联条件及内表边界，此路径不会调用 `resolveRelation`。
+
+从叶查询的 WHERE 到 EXISTS 之间，只允许单表达式括号、`AND`、`OR`、`IS TRUE` 和 `IS NOT FALSE`。例如 `WHERE NOT r.deleted AND EXISTS (SELECT 1 FROM public_records p WHERE p.id = r.id)` 可以执行，因为 NOT 只作用于并列条件。插件拒绝 `NOT EXISTS`，也拒绝用 NOT、XOR、比较、`IS NULL`、`IS FALSE`、`IS NOT TRUE`、CASE 或函数包裹 EXISTS，包括 `(EXISTS (...)) = 0` 和 `IF(EXISTS (...), 0, 1)`。
 
 派生与 UNION 组合中的物理表叶节点都须有实体映射；混合公共与受管分支时，公共分支保留原结果，受管分支各自过滤。允许的原 SQL EXISTS 可以位于叶查询的 WHERE；不能将受管表藏在投影、外层 WHERE 子查询、排序表达式或未支持的 JOIN 中。所有原始及新增参数在改写结束后统一按 SQL 顺序绑定。
 
@@ -732,13 +759,16 @@ ORDER BY r.id LIMIT ? OFFSET ?
 
 原 OR 条件作为整体保留，租户值用占位符绑定，分页参数仍对应原值。允许多个租户时生成 `IN (?, ...)`，空范围生成 `1 = 0`，不限范围则不追加该维度条件。该测试类直接比较完整 SQL 和按占位符顺序解析出的参数值，覆盖无 WHERE、OR 与分页、多值、空范围、不限范围、UNION ALL 及派生 COUNT；集成测试另在 H2 中验证实际查询结果。
 
-普通模式的未受管查询、严格模式的已登记公共查询，在没有附加本次查询条件时通常直通，但仍经过语法解析和全局结构检查：JSQLParser 5.4 无法解析的 SELECT、嵌套查询映射、TABLE 查询简写、管道式 FROM 查询及含 INSERT/UPDATE/DELETE 的 CTE 会报错。严格模式还拒绝所有 CTE 和未知表。已确认无需隔离的单表相同 SQL 可命中解析跳过缓存；附加查询条件、SQL 或 Mapper 数量变化会重新检查。
+普通模式的未受管查询、严格模式的已登记公共查询，在没有附加本次查询条件时通常直通，但仍经过语法解析和全局结构检查：JSQLParser 5.4 无法解析的 SELECT、嵌套查询映射、TABLE 查询简写、管道式 FROM 查询及含 INSERT/UPDATE/DELETE 的 CTE 会报错。严格模式还拒绝所有 CTE 和未知表。已登记单表的相同语句可复用下述改写骨架。
 
 原 SQL 和策略条件都检查完整词法 token，包括分号后的尾注释。当前拒绝 MySQL/MariaDB 可执行注释（`/*! ... */`、`/*M! ... */`）、嵌套块注释、`//` 注释、不满足空白要求的 `--text`，以及字符串和引用标识符之外的 `#`。这些形式在解析器与数据库之间可能有不同含义，不能原样放行，也不会通过删除内容来改变查询语义。公共查询、不限制范围和临时忽略同样执行此检查。
 
 普通块注释、合法 `-- ` 行注释和优化器提示继续支持；字符串、反引号或双引号标识符中的注释标记不按注释处理。单条语句可以带结尾分号及普通尾注释；分号后出现第二条语句或其他 SQL token 会拒绝。MySQL 的 `#` 行注释应改用 `-- ` 或普通块注释，不要依赖框架猜测数据库方言。
 
-单引号或双引号 token 中，紧邻引号的奇数个反斜杠会被拒绝：数据库 SQL mode 可能将该引号解释为转义字符，而解析器把它当作字符串边界。请优先使用参数绑定，SQL 中固定文本采用标准双写引号；不紧邻引号的普通反斜杠内容不受此检查影响。
+原 SQL 和新增条件中的字符串只接受标准单引号，引用标识符只接受成对的反引号或双引号。内部同类引号须双写，紧邻定界符的奇数个反斜杠会被拒绝。普通路径中的反斜杠不受影响。跨方言文本请使用参数绑定。
+
+- SQL 关键字可紧邻引号，例如 `LIKE'A%'`、`AND'x'='x'` 和 `` SELECT`id` FROM`t` ``。非关键字标识符和数值紧贴引号时拒绝，例如 `e'...'`、`N'...'`、`_utf8mb4'...'`。
+- 拒绝 `$$...$$`、`$tag$...$tag$`、`q'[...]'`、`U&'...'`、`U&"..."` 及跟在引号内容后的 `UESCAPE`。
 
 动态表名、分表、视图、同义词、无实体映射的标量 SQL，以及直接 JDBC、其他 ORM、存储过程不属于保护契约。表名按简单名称匹配，不支持按 schema 分权；部署时固定 schema/search path，避免同名表混淆。StatementType.STATEMENT 不在已验证范围内。
 
@@ -756,7 +786,7 @@ ORDER BY r.id LIMIT ? OFFSET ?
 
 **范围变化与查询缓存**
 
-隔离检查发生在 MyBatis 查询缓存命中前，新增条件与参数进入缓存键；六参数 Executor 查询也会重建 CacheKey。不同的隔离参数可以区分缓存，但关系表变化、权限撤销或 CURRENT_TIMESTAMP 推移未必改变参数，不能自动使旧结果失效。
+隔离检查发生在 MyBatis 查询缓存命中前，新增条件与参数进入缓存键；六参数 Executor 查询在改写后重建 CacheKey。即使 SQL 不变，三个入口也会固定已检查的 BoundSql，避免下游插件再次生成不同的动态 SQL。不同的隔离参数可以区分缓存，但关系表变化、权限撤销或 CURRENT_TIMESTAMP 推移未必改变参数，不能自动使旧结果失效。
 
 对于任职、成员关系、到期时间或撤权会影响可见范围的应用，建议先采用以下配置，再验证是否有必要引入结果缓存：
 
@@ -771,16 +801,22 @@ mybatis-flex:
 
 STATEMENT 限制一级缓存跨查询复用，cache-enabled=false 关闭 MyBatis 二级缓存。只关闭其中一个仍可能得到旧结果：SESSION 会话可以继续命中本地缓存；二级缓存则可能在新会话中复用旧关系判断。需要保留其他 Mapper 的二级缓存时，须保证受影响的读取不使用二级缓存，并验证关系表更新、到期及撤权的失效机制。只设 TTL 仍会留下过期前的旧权限窗口。
 
-应用还须更新请求范围快照，并管理 Redis 等业务结果缓存；这两个 MyBatis 配置不会处理它们。元数据缓存和“无需隔离 SQL”的解析跳过缓存不保存受管查询结果，不必因关系变化清空。
+应用还须更新请求范围快照，并管理 Redis 等业务结果缓存；这两个 MyBatis 配置不会处理它们。元数据和单表改写骨架均不缓存查询结果或请求范围。
 
 关闭查询缓存不改变数据库事务的快照语义。使用短生命周期 SqlSession 与适当的事务范围；长事务、已打开游标和已返回结果不会因关系变化自动撤回。要求执行时重新确认权限的操作，应在业务入口重判，不能把“每次查数据库”理解为任何时刻都能立即撤权。游标须在原授权范围内消费并关闭。
 
 **查询成本**
 
-原 SQL 解析使用模块内共享执行器，CPU 少于 4 时核心线程数为 1，否则为 CPU 数的一半；CPU 为 1 或 2 时最大线程数为 4，否则等于 CPU 数。等待队列最多 256 项；工作线程不继承请求上下文，空闲 60 秒可回收，daemon 线程不阻止 JVM 退出。Mapper 元数据刷新不重建执行器。队列满时拒绝解析，不在调用线程兜底执行，也不退回未隔离 SQL。
+原 SQL 首次解析使用模块共享的原生线程池，核心和最大线程数均为 `Math.max(4, Runtime.getRuntime().availableProcessors())`，等待队列容量为 2048。守护平台线程不继承请求上下文，空闲 60 秒可回收。Mapper 元数据刷新不重建解析池。队列满时拒绝解析，不在调用线程兜底执行，也不退回未隔离 SQL。
 
-JSQLParser 5.4 的原 SQL 解析超时覆盖排队与执行时间；超时或调用线程中断会取消任务，中断标志保留。策略条件的 parseCondExpression 沿用同步解析方式，不承诺与原 SQL 共享同一超时。Parser 和 AST 每次独立创建，不在线程间共享。
+JSQLParser 5.4 的原 SQL 解析超时覆盖排队与执行时间；超时或调用线程中断会取消任务，中断标志保留。策略条件的 parseCondExpression 沿用同步解析方式，不承诺与原 SQL 共享同一超时。每次实际解析都独立创建 Parser 和 AST。
 
 原参数的根属性名在每次查询中建立索引，字段和关系条件共用，避免每个新增参数重复扫描所有原参数；点号、数组下标、additionalParameters 与 Value 后缀的冲突避让保持一致。
 
-受管查询每次解析并改写 SQL，语法树不跨请求缓存；静态实体绑定可以复用。增加 IN 值、OR 分支和 EXISTS 会增加数据库的参数与执行成本。用实际数据量核对索引和查询计划，重点覆盖关联键、归属列与范围列；H2 行为验证不能替代目标数据库的性能验证。
+每个拦截器用 Caffeine 缓存最多 32 个重写器，以工厂的 `Configuration` 实例为弱键。工厂仍在使用时，GC 不会单独清掉重写器。工厂释放后，缓存不会阻止其配置被回收。Mapper 数量变化时，下次查询重建重写器和计划缓存。
+
+每个重写器按语句 ID 和完整 SQL 缓存已登记单物理表 SELECT 的不可变改写计划。计划只保留静态表绑定、别名、SQL 前后缀及原参数顺序。缓存总权重上限为 1,048,576，单项权重为 64 加上语句 ID、原 SQL、前后缀的字符数以及参数下标数组的字节数。权重用于估算缓存成本，实际条数随 SQL 长度和参数数量变化。计划连续 30 分钟未访问即过期。未登记表、JOIN、子查询、UNION 和 CTE 不进入此缓存。
+
+命中时跳过主 SQL 解析，重新获取当前策略和附加条件，逐条检查词法、关系与绑定参数，再按最终 SQL 顺序插入隔离参数。适配后的原参数个数不符时回到完整解析。无策略且无附加条件的已登记表可原样返回。
+
+增加 IN 值、OR 分支和 EXISTS 会增加数据库的参数与执行成本。用实际数据量核对索引和查询计划，重点覆盖关联键、归属列与范围列；H2 行为验证不能替代目标数据库的性能验证。

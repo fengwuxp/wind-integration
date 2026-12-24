@@ -1,8 +1,8 @@
 # 阿里云 KMS 加解密与托管凭据
 
-`WindCryptoClient` 按密钥标识加解密，`WindCredentialsClient` 按名称和版本读取托管凭据。阿里云适配由 `wind-kms-alibabacloud` 提供。应用可以显式装配客户端，也可以在配置加载阶段经 Java SPI 取得默认客户端。
+`wind-kms-alibabacloud` 提供两类客户端。`WindCryptoClient` 加密时指定密钥 ID，解密时传入密文并沿用加密时的上下文。阿里云实现不校验解密调用中传入的 `keyId`。`WindCredentialsClient` 按名称读取托管凭据，部分凭据类型还可指定版本。
 
-显式装配先按[认证与鉴权](index.md)选择身份。下面保留默认 KMS 路径的独立身份选择规则，Spring 产品 Bean 与启动 SPI 的作用时机分别说明。
+显式装配客户端时，先按[认证与鉴权](index.md)选择身份。在配置加载阶段通过 Java SPI 获取默认客户端时，KMS 会独立选择初始身份。
 
 ## 使用 KMS 加解密和读取托管凭据
 

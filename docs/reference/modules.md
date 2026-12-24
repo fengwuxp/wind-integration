@@ -11,7 +11,7 @@
 | artifactId | 使用条件 |
 | --- | --- |
 | [wind-oss-api](../../abstractions/oss/pom.xml) | 通过统一接口上传、读取和管理对象。应用提供所选实现的客户端 |
-| [wind-kms-api](../../abstractions/kms/pom.xml) | 按密钥标识加解密，或按名称、版本读取托管凭据。应用直接提供客户端，或按需要登记 SPI |
+| [wind-kms-api](../../abstractions/kms/pom.xml) | 对业务数据加解密，或按名称读取托管凭据。版本选择取决于服务和凭据类型。应用直接提供客户端，或按需要登记 SPI |
 | [wind-message-api](../../abstractions/message/pom.xml) | 使用邮件等消息模型、模板和发送契约。发送器由应用选择 |
 
 ## 供应商实现与 Spring 装配
@@ -36,7 +36,7 @@
 | [wind-integration-core](../../core/pom.xml) | 服务之间共享租户、工作空间隔离模型与上下文，或使用任务、工作流参与者等公共契约。该构件传递引入 `wind-message-api`。 |
 | [wind-operator](../../wind-operator/pom.xml) | 构造操作者身份和操作主体类型，匹配当前应用。 |
 | [wind-infra-commons](../guides/infrastructure.md) | 按业务键加锁、为回调划定事务、组装模板消息、读取 KMS 凭据，或用 Redis 为多个实例共享分时段序号。 |
-| [mybatis-flex-extends](../guides/mybatis-flex.md) | 在 MyBatis-Flex 读写中应用数据隔离、字段填充等规则，按需注册拦截器和监听器。 |
+| [mybatis-flex-extends](../guides/mybatis-flex.md) | 通过拦截器限制查询范围，通过监听器在插入时填充归属字段。更新和删除由应用校验目标归属。 |
 
 `wind-infra-commons` 使用 Wind Middleware 的 `WindLock`、`TemporalSequenceFactory` 等类型。应用接入 Integration 的 Redisson 适配即可复用这些契约。Spring Boot 服务骨架、请求追踪、配置中心等基础能力由 Middleware 提供。[基础设施模块依赖](../../extends/infra-commons/pom.xml)
 

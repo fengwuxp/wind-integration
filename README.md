@@ -1,4 +1,4 @@
-# wind-integration
+# Wind Integration
 
 Wind Integration 是面向业务应用的共享能力与外部系统接入组件库。它为服务提供对象存储、KMS 和通知渠道适配，也提供数据隔离、指标计算、流程路径、金额、文档处理及即时通信组件，减少这些能力在多个应用中的重复建设。
 
@@ -18,7 +18,7 @@ Wind Integration 是面向业务应用的共享能力与外部系统接入组件
 | 选用金额、Office 或 IM 等共享能力 | [模块能力与应用责任](docs/README.md#能力如何进入应用) |
 | 查询模块坐标、运行测试和定位失败 | [模块参考](docs/reference/modules.md) · [开发与验证](docs/contributing.md) |
 
-服务启动、Nacos、Trace、国际化和通用组件由 Wind Middleware 维护。用户认证、JWT、验证码、MFA 与访问控制由 Wind Security 维护。两项目的开发者入口均为仓库内的 `docs/README.md`。[Wind Middleware](https://github.com/fengwuxp/wind-middleware) · [Wind Security](https://github.com/fengwuxp/wind-security)
+服务启动、Nacos、Trace、国际化和通用组件由 Wind Middleware 维护。用户认证、JWT、验证码、MFA 与访问控制由 Wind Security 维护。[Wind Middleware 开发者 Wiki](https://github.com/fengwuxp/wind-middleware/blob/main/docs/README.md) · [Wind Security 开发者 Wiki](https://github.com/fengwuxp/wind-security/blob/main/docs/README.md)
 
 ## 依赖迁移
 

@@ -35,8 +35,8 @@ Wind Integration 为后端应用提供共享业务模型、计算组件，以及
 
 | 项目 | 负责的内容 | 开发者入口 |
 | --- | --- | --- |
-| Middleware | 服务启动与 HTTP 通用处理、配置加载、Trace、i18n、日志、通用类型及 Nacos、Sentinel、RocketMQ、ElasticJob 适配 | [Middleware Wiki](https://github.com/fengwuxp/wind-middleware/blob/main/docs/README.md) · [项目分工](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md) |
-| Security | 用户认证、JWT、验证码、MFA、权限和访问控制契约 | [Security Wiki](https://github.com/fengwuxp/wind-security/blob/main/docs/README.md) |
+| Middleware | 服务启动与 HTTP 通用处理、配置加载、Trace、i18n、日志、通用类型及 Nacos、Sentinel、RocketMQ、ElasticJob 适配 | [Wind Middleware 开发者 Wiki](https://github.com/fengwuxp/wind-middleware/blob/main/docs/README.md) · [项目分工](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md) |
+| Security | 用户认证、JWT、验证码、MFA、权限和访问控制契约 | [Wind Security 开发者 Wiki](https://github.com/fengwuxp/wind-security/blob/main/docs/README.md) |
 | Integration | 外部系统接入、基础设施、数据隔离，以及指标、流程、金额、Office 和 IM 等共享应用能力 | 本 Wiki |
 
 三个项目的源码与文档入口分别位于对应仓库。[Wind Middleware](https://github.com/fengwuxp/wind-middleware) · [Wind Security](https://github.com/fengwuxp/wind-security) · [Wind Integration](https://github.com/fengwuxp/wind-integration)

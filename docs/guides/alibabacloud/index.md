@@ -291,13 +291,13 @@ KMS 默认路径优先读取默认加密 AK 文件，确认文件缺失后才检
 
 采用 [Middleware 的 Logback 模板](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/kafka-logging.md#配置-logback)时，日志配置文件也按完整值选择。内置文件仅对应 `dev`、`sit`、`pre`、`prod` 四个单独的值。使用组合值时需显式指定要加载的日志配置文件。
 
-1. 核对所有生效配置来源，移除旧身份字段。高优先级配置省略字段仍会保留低优先级的旧值。重新装配客户端，分别检查产品身份、KMS 默认 SPI 与普通 Java 默认入口的实际凭据来源。
+1. 核对所有生效配置来源，移除旧身份字段。按键合并时，高优先级配置中省略的字段仍可能沿用旧值。Nacos 不同分组使用相同 Data ID 时，还要检查[属性源是否被整份替换](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/nacos-config.md#同名属性的覆盖顺序)。重新装配客户端，分别检查产品身份、KMS 默认 SPI 与普通 Java 默认入口的实际凭据来源。
 2. 在验证环境检查首次资源调用和动态凭据刷新。启用环境隔离时，查询同一条已有记录，再插入测试记录并核对环境列和回读结果。确认日志按预期输出。
 3. 演练回退时，恢复匹配的构建产物、完整身份配置和 Secret 引用，重新核对资源访问、记录可见性和日志。若必须变更 profile，先确定新旧环境值下的数据迁移和回退办法。
 
 ## 产品接入
 
-选择身份之后，再配置产品资源和调用方式。下列 artifactId 均属于 `com.wind.integration`；Spring 的 OSS、邮件还需本页前述 Starter，普通 Java 直接引入产品与凭据模块即可。
+下列构件的 `groupId` 均为 `com.wind.integration`。使用 Spring 自动装配 OSS、邮件客户端或默认凭据时，引入[阿里云 Starter](#在-spring-boot-使用共享身份)。在普通 Java 中创建客户端，或在 Spring 中自行创建凭据和客户端 Bean 时，引入所需的产品和凭据模块即可。钉钉机器人使用群配置，无需阿里云凭据。
 
 | 产品与构件 | 产品页说明 |
 | --- | --- |

@@ -318,7 +318,15 @@ body 可以表达 TEXT、IMAGE、VIDEO、AUDIO、FILE。枚举存在不等于模
 
 广播先查会话成员，再查其连接：本机找到则发 Socket.IO 事件，否则构造远端 HTTP 代理。当前远端代理固定使用 `http://节点地址:8080`，路由路径来自 `/inc/basic/im/route/message`、`revoked-message` 和 `session-status`；它与 Socket.IO 的 8081 是不同端口。现有 URL 拼接还可能产生双斜线，应核对部署路由而非直接推定跨节点可用。
 
-跨节点还需显式扫描或导入 `WindImMessageRouteController`，提供内部可信通信和节点可达地址；隐藏接口注解不会执行鉴权。这些路由只能交给受保护的内部入口。默认远端发送会捕获异常写日志，存活检查固定返回 true；本地发送也没有接收端 ACK，部分错误会被捕获。Future 正常结束和内部 HTTP 返回都不构成终端送达证明。[连接与路由实现](../../wind-im/src/main/java/com/wind/integration/im/connection/) · [内部路由](../../wind-im/src/main/java/com/wind/integration/im/controller/WindImMessageRouteController.java)
+跨节点通信需要显式扫描或导入 `WindImMessageRouteController`，并提供节点间可达的地址。隐藏接口的注解不会执行鉴权。
+
+消息转发涉及用户数据，按[内网 API 分级](https://github.com/fengwuxp/wind-middleware/blob/main/docs/development/internal-apis.md#按操作后果选择等级)应采用 `secure` 级别的保护。现有路径位于 `basic` 下，只匹配 `/inc/secure/**` 的验签规则不会覆盖这些路由。
+
+- 只允许授权节点从内部入口调用。发送端对实际请求加签，接收端验签并检查节点身份、接口权限和接收人的会话权限。两端还需处理重放与重复投递。
+- 核对两端[参与签名的路径](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/request-signing.md#两端必须得到相同的签名文本)，尤其留意双斜线和代理重写。调整路径时同步修改调用端、控制器和入口规则。
+- 签名不加密消息正文。默认代理使用 HTTP，部署时还需用 TLS 等方式保护节点间传输。
+
+默认远端发送会捕获异常写日志，存活检查固定返回 true。本地发送也没有接收端 ACK，部分错误会被捕获。Future 正常结束和内部 HTTP 返回都不构成终端送达证明。[连接与路由实现](../../wind-im/src/main/java/com/wind/integration/im/connection/) · [内部路由](../../wind-im/src/main/java/com/wind/integration/im/controller/WindImMessageRouteController.java)
 
 离线时没有连接可投递，模块不会在重连后自动补发历史。消息仓库接口只声明 save；历史查询可由应用实现 `WindSocketSessionMessageQueryService`，其二参重载默认每页 100 条，应用实现须按发送顺序倒序返回。断线补拉位置、持久化顺序号、未读与已读、撤回后的历史展示都由应用协议定义。
 
@@ -340,6 +348,6 @@ body 可以表达 TEXT、IMAGE、VIDEO、AUDIO、FILE。枚举存在不等于模
 
 随后分别验证发送者 ACK、接收端事件、断线补拉、多端冲突、异常断开后的连接清理，以及跨节点内部路由。单节点回调或 Mock Redis 的成功不能替代这些结果。
 
-在目标环境用实际前端、反向代理、Socket.IO 服务、Redis 和跨节点 HTTP 路由完成联调。按消息 ID 对照持久化结果与接收端事件，确认断线或重试后的最终状态。
+跨节点联调时，让发送者和接收者连接不同节点，分别验证节点未认证、签名无效、接收人无会话权限三种请求均在转发前被拒绝。再通过实际前端、反向代理、Socket.IO 服务、Redis 和内部 HTTP 路由发送正常消息，按消息 ID 对照持久化结果与接收端事件，确认断线或重试后的最终状态。
 
 [返回 Wiki](../README.md)

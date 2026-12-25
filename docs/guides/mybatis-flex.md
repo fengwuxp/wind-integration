@@ -213,7 +213,7 @@ flattenTree 接受非空根节点，返回包含根节点的深度优先前序�
 
 环境隔离使用 `spring.profiles.active` 的完整属性值，`DataIsolationContextHolder.getEnv()` 通过 `ServiceInfoUtils.getSpringProfilesActive()` 读取，读插件和插入监听器共用这一来源。该值不会拆分多个 profile，例如 `dev,local` 会作为一个环境字符串；手动设置 active profiles 或采用默认 profile 时，也应确认这个属性实际可读。在 trace 中绑定 ENVIRONMENT 不会覆盖它。
 
-租户、工作空间和测试数据的查询隔离分别识别 `TenantIsolationObject`、`WorkspaceIsolationObject` 和 `TestDataIsolationObject`。需要插入时填充的实体应实现表中的 Settable 子接口，并装配对应监听器；子接口同时满足查询隔离的识别条件。只有 setter 而未实现子接口的对象不会被这些监听器填充。迁移已有实体时，需要同时调整接口声明和全局监听器注册；仅保留原读取接口会停止对应的自动填充。
+租户、工作空间和测试数据的查询隔离分别识别 `TenantIsolationObject`、`WorkspaceIsolationObject` 和 `TestDataIsolationObject`。需要插入时填充的实体应实现表中的 Settable 子接口，并装配对应监听器；子接口同时满足查询隔离的识别条件。只有 setter 而未实现子接口的对象不会被这些监听器填充。迁移已有实体时，需要同时调整接口声明和全局监听器注册；仅保留原读取接口会停止对应的自动填充。`wind-integration-core` 另提供 `UserIsolationObject` 与 `SettableUserIsolationObject` 供显式 `USER` 读隔离或应用自定义填充复用；本模块未内置用户归属插入监听器，创建人或拥有者字段由业务写入路径显式赋值。
 
 租户监听器直接调用 `SettableTenantIsolationObject.setTenantId`；使用 Lombok `@Setter` 的 tenantId 字段可自动提供该方法。物理列可用 `@Column` 重命名；采用其他 Java 属性存储租户时，由 getTenantId/setTenantId 委托到该属性，读取规则另按[配置字段与允许范围](data-isolation.md#配置字段与允许范围)配置。当前租户上下文仍采用 Long 兼容约定。
 

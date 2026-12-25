@@ -42,7 +42,7 @@ try (var oss = AlibabaCloudOssClient.withCredential(
 | 要做什么 | 调用与结果 |
 | --- | --- |
 | 管理存储桶 | `createBucket` 先检查桶是否存在，再决定是否创建；`deleteBucket` 删除指定桶，`isBucketExists` 查询桶是否存在。桶管理通过客户端调用。 |
-| 上传对象 | `uploadFile` 向指定 key 覆盖写入，随后读取元数据并返回 `WindOssFile`。可选 `metadata` 参数是用户自定义元数据，不是设置 HTTP `Content-Type` 等系统元数据的入口。 |
+| 上传对象 | `uploadFile` 向指定 key 覆盖写入，随后读取元数据并返回 `WindOssFile`。已通过内容检测确定媒体类型时，调用 `uploadFile(bucket, key, inputStream, contentType, metadata)`（或桶模板对应四参重载）写入标准 HTTP `Content-Type`，`contentType` 不能为空白；`metadata` 仅传递用户自定义元数据。未实现显式 `contentType` 的自定义客户端会抛出 `UnsupportedOperationException`，不会静默退回按文件名推断。[服务端上传类型校验](https://github.com/fengwuxp/wind-middleware/blob/main/docs/guides/web-server.md#校验上传文件类型与后缀) |
 | 下载或删除对象 | `downloadFile` 返回需关闭的输入流；`deleteFile` 删除指定 key。 |
 | 按前缀列举 | `listFiles(bucket, prefix, maxKeys)` 返回一页对象键，不自动翻页，也不返回续页 Token。`maxKeys` 按原值传给 SDK，允许范围由 OSS 服务决定，不能用重复的同参调用遍历下一页。 |
 | 复制对象 | `copyFile(bucket, objectKey, destBucket)` 在目标桶保留同名 key；四参数重载可另给 `destKey`。复制后源对象仍保留。 |

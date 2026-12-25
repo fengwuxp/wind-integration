@@ -25,7 +25,7 @@
 
 | 业务操作 | 公共契约与构件 | 实现方需要处理什么 |
 | --- | --- | --- |
-| 按 Bucket 和对象键读写文件 | `wind-oss-api` 的 `WindOssClient`；固定一个 Bucket 时可使用 `BucketOperationsTemplate` | 上传、下载、复制、删除、列举和元数据访问，以及客户端连接与流的生命周期 |
+| 按 Bucket 和对象键读写文件 | `wind-oss-api` 的 `WindOssClient`；固定一个 Bucket 时可使用 `BucketOperationsTemplate` | 上传（含显式指定标准 `Content-Type` 的重载；不支持时保留默认实现抛出 `UnsupportedOperationException`，不退回文件名推断）、下载、复制、删除、列举和元数据访问，以及客户端连接与流的生命周期 |
 | 加解密业务数据，按名称读取托管凭据。能否指定版本取决于服务和凭据类型 | `wind-kms-api` 的 `WindCryptoClient`、`WindCredentialsClient` | 对接密钥服务，转换请求和结果；需要 Java SPI 发现时提供 `WindKmsClientProvider` |
 | 生成通知内容并交给渠道发送 | `wind-message-api` 的消息模型、`TemplateMessageFactory` 和 `MessageSender` | 将消息转换为渠道请求，并返回或传播发送结果 |
 

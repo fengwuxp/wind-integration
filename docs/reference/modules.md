@@ -44,10 +44,11 @@
 
 ## 共享业务模型与计算
 
-金额、流程路径和指标的模型及计算组件可在普通 Java 代码中调用。指标取数、流程实例保存以及 IM 运行仍需要各自的应用资源，具体条件如下。
+输入净化、金额、流程路径和指标的模型及计算组件可在普通 Java 代码中调用。指标取数、流程实例保存以及 IM 运行仍需要各自的应用资源，具体条件如下。
 
 | artifactId | 在什么情况下使用 |
 | --- | --- |
+| [wind-sanitizer](../guides/sanitizer.md) | 校验不可信文本控制符、前端资源引用与跳转目标，转义 HTML 文本或按白名单策略净化富文本 HTML 片段。 |
 | [wind-office-core](../../office/core/pom.xml) | 定义文档任务、状态及格式化契约；使用流程见 [Excel 指南](../guides/excel.md)。 |
 | [wind-office-excel](../guides/excel.md) | Excel 与 CSV 读写、导入导出任务、动态列和多 Sheet 渲染。 |
 | [wind-metrics](../guides/metrics.md) | 定义指标、生成统计 SQL、计算结果。宿主应用提供事实表映射、查询执行与快照存储。 |

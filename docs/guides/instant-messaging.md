@@ -25,7 +25,7 @@
 
 TEXT 是纯文本，默认保留 `a<b`、`List<String>`、字面实体及脚本源码，不将其作为 HTML 解析；空白内容和非法附件地址仍会拒绝。接收端必须通过 `textContent` 或框架文本插值显示正文，禁止将正文作为 HTML、脚本或模板执行。附件仅校验 HTTP(S) 或相对资源引用，不改写签名 URL；资源访问权限、metadata/variables 的业务键和取值由消费应用验证，不能依靠递归 HTML 转义取得信任。
 
-确实接收 HTML 时，显式选择 `sanitizeHtml`（返回安全 HTML 片段）或 `sanitizeHtmlToPlainText`（去掉标记并按 HTML 语义解码实体，不保留排版，也不应重复转换）。`escapeForHtmlText` 使用 Commons Text 保留原文并编码 HTML 文本位置所需字符。严格策略拒绝使用 `assertAllowedContent`，不把它作为普通 TEXT 消息的默认入口。
+确实接收 HTML 时，显式选择 `sanitizeHtml`（返回安全 HTML 片段）或 `sanitizeHtmlToPlainText`（去掉标记并按 HTML 语义解码实体，不保留排版，也不应重复转换）。`escapeForHtmlText` 使用 Commons Text 保留原文并编码 HTML 文本位置所需字符。严格策略拒绝使用 `assertAllowedContent`，不把它作为普通 TEXT 消息的默认入口。普通 HTTP 接口或业务模块需要独立校验文本控制符、净化富文本 HTML 片段或检查跳转地址时，可直接引入 [`wind-sanitizer`](sanitizer.md)。
 
 内部路由检查公共信封、内外层会话一致性和非空接收人，状态通知要求 SYSTEM 主体。设备字段沿用现有连接查询方法的校验。宿主还须认证调用节点并核对接收人的业务访问权限。状态通知由业务完成状态更新后产生，客户端不能用它发起状态变更。
 

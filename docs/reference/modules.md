@@ -53,7 +53,7 @@
 | [wind-office-excel](../guides/excel.md) | Excel 与 CSV 读写、导入导出任务、动态列和多 Sheet 渲染。 |
 | [wind-metrics](../guides/metrics.md) | 定义指标、生成统计 SQL、计算结果。宿主应用提供事实表映射、查询执行与快照存储。 |
 | [wind-money](../../wind-money/pom.xml) | 在内存中表示金额与币种，进行同币种运算和精度转换。涉及资金账户、复式记账、留置冻结与清结算时接入 [Wind Funds · 玉衡](https://github.com/fengwuxp/wind-funds)。 |
-| [wind-im](../guides/instant-messaging.md) | 存量维护：接入 `netty-socketio` 聊天会话、消息与路由；新建实时通信与 IM 服务推荐使用 [Wind Socket.IO · 天津](https://github.com/fengwuxp/wind-socketio)。 |
+| [wind-im](../guides/instant-messaging.md) | 存量维护：接入 `netty-socketio` 聊天会话、消息与路由；新建实时通信与 IM 服务推荐使用 [Wind Socket.IO · 河鼓](https://github.com/fengwuxp/wind-socketio)。 |
 | [wind-workflow](../guides/workflow.md) | 根据定义和业务变量解析路径，无需云客户端。应用负责候选人解析、任务推进和实例保存。 |
 
 ## 构建与旧工程迁移

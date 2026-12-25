@@ -19,7 +19,7 @@ Wind Integration（中文名**阁道**，取奎宿星官连接天河与紫宫之
 | 选用金额、Office 或 IM 等共享能力 | [模块能力与应用责任](docs/README.md#能力如何进入应用) |
 | 查询模块坐标、运行测试和定位失败 | [模块参考](docs/reference/modules.md) · [开发与验证](docs/contributing.md) |
 
-服务启动、Nacos、Trace、国际化和通用组件由 Wind Middleware（天枢）维护；用户认证、JWT、验证码、MFA 与访问控制由 Wind Security（天关）维护；新建 Socket.IO 实时通信、分布式任务调度和资金账本分别由独立的 Wind Socket.IO（天津）、Wind Job（璇玑）和 Wind Funds（玉衡）承载。[Wind Middleware · 天枢 开发者 Wiki](https://github.com/fengwuxp/wind-middleware/blob/main/docs/README.md) · [Wind Security · 天关 开发者 Wiki](https://github.com/fengwuxp/wind-security/blob/main/docs/README.md) · [Wind 项目全景与文档导航](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md)
+服务启动、Nacos、Trace、国际化和通用组件由 Wind Middleware（天枢）维护；用户认证、JWT、验证码、MFA 与访问控制由 Wind Security（天关）维护；新建 Socket.IO 实时通信、分布式任务调度和资金账本分别由独立的 Wind Socket.IO（河鼓）、Wind Job（璇玑）和 Wind Funds（玉衡）承载。[Wind Middleware · 天枢 开发者 Wiki](https://github.com/fengwuxp/wind-middleware/blob/main/docs/README.md) · [Wind Security · 天关 开发者 Wiki](https://github.com/fengwuxp/wind-security/blob/main/docs/README.md) · [Wind 项目全景与文档导航](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md)
 
 ## 依赖迁移
 

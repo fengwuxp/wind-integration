@@ -4,7 +4,7 @@
 
 [应用依赖](#应用先准备哪些能力) · [JWT 握手](#握手时校验设备和令牌) · [服务端入口](#显式注册可信事件入口) · [前端连接](#前端连接同一个-namespace) · [事件与 ACK](#事件和-ack-分别说明什么) · [离线与跨节点](#会话连接离线与跨节点) · [接入验收](#接入验收的边界)
 
-> **选型提示**：新建实时通信与 IM 服务推荐优先采用面向 JDK 25 虚拟线程与 Spring Boot 4 的 [Wind Socket.IO · 天津](https://github.com/fengwuxp/wind-socketio)（`com.wind.socketio`，原生实现 Socket.IO v5，旨在统一替代 `netty-socketio`、`wind-websocket` 与 `wind-im`）。本页用于维护已接入 `wind-im` 的存量应用。[代际选型路标](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md#代际演进与选型路标)
+> **选型提示**：新建实时通信与 IM 服务推荐优先采用面向 JDK 25 虚拟线程与 Spring Boot 4 的 [Wind Socket.IO · 河鼓](https://github.com/fengwuxp/wind-socketio)（`com.wind.socketio`，原生实现 Socket.IO v5，旨在统一替代 `netty-socketio`、`wind-websocket` 与 `wind-im`）。本页用于维护已接入 `wind-im` 的存量应用。[代际选型路标](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md#代际演进与选型路标)
 
 本文使用 Wind Integration `4.1.0-SNAPSHOT` 和 JDK 25。传输基于 `com.socketio4j:netty-socketio-core`，当前版本由项目 revision 管理。`wind-websocket` 提供会话与消息契约，`wind-im` 连接 Socket.IO、Redisson 和应用 SPI。使用 Socket.IO 客户端，不能用普通 WebSocket 客户端直接替代其事件协议。
 

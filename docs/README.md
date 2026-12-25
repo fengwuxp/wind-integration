@@ -1,4 +1,4 @@
-# Wind Integration 开发者 Wiki
+# Wind Integration · 阁道 开发者 Wiki
 
 Wind Integration 为后端应用提供共享业务模型、计算组件，以及存储、密钥和消息等外部系统的接口与适配器。接入条件取决于选用的能力：金额运算和流程路径计算可以在普通 Java 代码中完成；指标查询需要业务数据源；访问云服务还需要所选供应商的客户端、身份和资源。当前文档对应 4.1 分支，使用 JDK 25。[项目首页](../README.md) · [开始选模块](getting-started/existing-project.md)
 
@@ -23,7 +23,7 @@ Wind Integration 为后端应用提供共享业务模型、计算组件，以及
 | 定义指标、映射业务字段、查询并计算结果 | [指标指南](guides/metrics.md) |
 | 按业务条件计算审批参与路径 | [流程设计与接入](guides/workflow.md) |
 | 读写 Excel、批量导入导出或生成多 Sheet 文档 | [读取、导入与导出 Excel](guides/excel.md) |
-| 接入 Socket.IO 聊天会话、消息与跨节点路由 | [接入即时消息会话](guides/instant-messaging.md) |
+| 接入 Socket.IO 聊天会话、消息与跨节点路由 | 新服务推荐 [Wind Socket.IO · 天津](https://github.com/fengwuxp/wind-socketio)；存量 `wind-im` 维护见[接入即时消息会话](guides/instant-messaging.md) |
 | 统一存储、密钥或消息调用，接入已有 SDK | [公共接口](guides/common-apis.md) |
 | 已选择阿里云 OSS、KMS 或 DirectMail | [统一认证与产品选择](guides/alibabacloud/index.md) |
 | 向钉钉群发送机器人通知 | [钉钉群机器人](guides/alibabacloud/dingtalk.md) |
@@ -31,15 +31,16 @@ Wind Integration 为后端应用提供共享业务模型、计算组件，以及
 | 给查询加行级约束，或在插入时填充归属字段 | [MyBatis-Flex 扩展](guides/mybatis-flex.md) · [数据隔离](guides/data-isolation.md) · [插入监听器](guides/mybatis-flex.md#insert-listeners) · [验证与排障](reference/data-isolation-diagnostics.md) |
 | 查 Maven 坐标或从源码构建验证 | [模块参考](reference/modules.md) · [开发与验证](contributing.md) |
 
-## 三个项目如何组合
+## Wind 项目如何组合
 
 | 项目 | 负责的内容 | 开发者入口 |
 | --- | --- | --- |
-| Middleware | 服务启动与 HTTP 通用处理、配置加载、Trace、i18n、日志、通用类型及 Nacos、Sentinel、RocketMQ、ElasticJob 适配 | [Wind Middleware 开发者 Wiki](https://github.com/fengwuxp/wind-middleware/blob/main/docs/README.md) · [项目分工](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md) |
-| Security | 用户认证、JWT、验证码、MFA、权限和访问控制契约 | [Wind Security 开发者 Wiki](https://github.com/fengwuxp/wind-security/blob/main/docs/README.md) |
-| Integration | 外部系统接入、基础设施、数据隔离，以及指标、流程、金额、Office 和 IM 等共享应用能力 | 本 Wiki |
+| Middleware · 天枢 | 服务启动与 HTTP 通用处理、配置加载、Trace、i18n、日志、通用类型及 Nacos、Sentinel、RocketMQ 适配 | [Wind Middleware · 天枢 开发者 Wiki](https://github.com/fengwuxp/wind-middleware/blob/main/docs/README.md) · [项目全景](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md) |
+| Security · 天关 | 用户认证、JWT、验证码、MFA、权限和访问控制契约 | [Wind Security · 天关 开发者 Wiki](https://github.com/fengwuxp/wind-security/blob/main/docs/README.md) |
+| Integration · 阁道 | 外部系统接入、基础设施、数据隔离，以及指标、流程、金额、Office 和存量 IM 等共享应用能力 | 本 Wiki |
+| Job · 璇玑 / Funds · 玉衡 / Socket.IO · 天津 / Payment · 市楼 | 无注册中心分布式调度、嵌入式账户与复式记账、Socket.IO v5 实时通信与支付渠道插件 | [代际选型与各自入口](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md#代际演进与选型路标) |
 
-三个项目的源码与文档入口分别位于对应仓库。[Wind Middleware](https://github.com/fengwuxp/wind-middleware) · [Wind Security](https://github.com/fengwuxp/wind-security) · [Wind Integration](https://github.com/fengwuxp/wind-integration)
+各项目的源码与文档入口分别位于对应仓库：[Wind Middleware · 天枢](https://github.com/fengwuxp/wind-middleware) · [Wind Security · 天关](https://github.com/fengwuxp/wind-security) · [Wind Integration · 阁道](https://github.com/fengwuxp/wind-integration) · [Wind Job · 璇玑](https://github.com/fengwuxp/wind-job) · [Wind Funds · 玉衡](https://github.com/fengwuxp/wind-funds) · [Wind Socket.IO · 天津](https://github.com/fengwuxp/wind-socketio) · [Wind Payment Plugin · 市楼](https://github.com/fengwuxp/wind-payment-plugin)。
 
 Integration 根 POM 继承 Middleware 的构建与依赖约定，并导入 Security BOM 管理版本。运行依赖随所选模块确定，例如 IM 引入 Security 认证组件。BOM 版本管理和应用实际加载的 JAR 需分别核对。[根 POM](../pom.xml) · [IM 依赖](../wind-im/pom.xml)
 

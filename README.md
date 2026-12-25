@@ -1,6 +1,6 @@
-# Wind Integration
+# Wind Integration · 阁道
 
-Wind Integration 是面向业务应用的共享能力与外部系统接入组件库。它为服务提供对象存储、KMS 和通知渠道适配，也提供数据隔离、指标计算、流程路径、金额、文档处理及即时通信组件，减少这些能力在多个应用中的重复建设。
+Wind Integration（中文名**阁道**，取奎宿星官连接天河与紫宫之通道、沟通异构系统之意）是面向业务应用的外部系统接入与共享能力组件库。它为服务提供对象存储、KMS 和通知渠道适配，也提供数据隔离、指标计算、流程路径、金额和文档处理等共享组件，减少这些能力在多个应用中的重复建设。
 
 应用选用所需模块，提供可信主体、业务规则、数据源及运行资源。例如，审批服务用流程定义计算参与路径，由应用保存审批实例并执行任务；统计报表用指标定义统一口径，由应用决定事实映射、生效修订和快照存储。从 [开发者 Wiki](docs/README.md) 按任务进入相应指南。当前 4.1 分支使用 JDK 25，依赖以本分支的 POM 为准。
 
@@ -18,7 +18,7 @@ Wind Integration 是面向业务应用的共享能力与外部系统接入组件
 | 选用金额、Office 或 IM 等共享能力 | [模块能力与应用责任](docs/README.md#能力如何进入应用) |
 | 查询模块坐标、运行测试和定位失败 | [模块参考](docs/reference/modules.md) · [开发与验证](docs/contributing.md) |
 
-服务启动、Nacos、Trace、国际化和通用组件由 Wind Middleware 维护。用户认证、JWT、验证码、MFA 与访问控制由 Wind Security 维护。[Wind Middleware 开发者 Wiki](https://github.com/fengwuxp/wind-middleware/blob/main/docs/README.md) · [Wind Security 开发者 Wiki](https://github.com/fengwuxp/wind-security/blob/main/docs/README.md)
+服务启动、Nacos、Trace、国际化和通用组件由 Wind Middleware（天枢）维护；用户认证、JWT、验证码、MFA 与访问控制由 Wind Security（天关）维护；新建 Socket.IO 实时通信、分布式任务调度和资金账本分别由独立的 Wind Socket.IO（天津）、Wind Job（璇玑）和 Wind Funds（玉衡）承载。[Wind Middleware · 天枢 开发者 Wiki](https://github.com/fengwuxp/wind-middleware/blob/main/docs/README.md) · [Wind Security · 天关 开发者 Wiki](https://github.com/fengwuxp/wind-security/blob/main/docs/README.md) · [Wind 项目全景与文档导航](https://github.com/fengwuxp/wind-middleware/blob/main/docs/reference/wind-projects.md)
 
 ## 依赖迁移
 
